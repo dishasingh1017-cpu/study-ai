@@ -1,0 +1,6 @@
+{
+  "name": "StudyPilot",
+  "description": "AI-powered student planner with adaptive scheduling, YouTube lecture chunking, smart notes, daily practice sets, and deadline reminders.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

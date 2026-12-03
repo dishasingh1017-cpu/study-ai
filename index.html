@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <script>
+      (function () {
+        if (window.__spResizeObserverPatched) return;
+        window.__spResizeObserverPatched = true;
+        var NativeRO = window.ResizeObserver;
+        if (typeof NativeRO === 'function') {
+          window.ResizeObserver = function SafeResizeObserver(callback) {
+            var pending = new Map();
+            var rafId = null;
+            var disconnected = false;
+            var ro = new NativeRO(function (entries, observer) {
+              if (disconnected) return;
+              for (var i = 0; i < entries.length; i++) {
+                pending.set(entries[i].target, entries[i]);
+              }
+              if (rafId === null) {
+                rafId = window.requestAnimationFrame(function () {
+                  rafId = null;
+                  if (disconnected || pending.size === 0) return;
+                  var batch = Array.from(pending.values());
+                  pending.clear();
+                  callback(batch, observer);
+                });
+              }
+            });
+            var origObserve = ro.observe.bind(ro);
+            var origUnobserve = ro.unobserve.bind(ro);
+            var origDisconnect = ro.disconnect.bind(ro);
+            ro.observe = function (target, options) {
+              disconnected = false;
+              return origObserve(target, options);
+            };
+            ro.unobserve = function (target) {
+              pending.delete(target);
+              return origUnobserve(target);
+            };
+            ro.disconnect = function () {
+              disconnected = true;
+              pending.clear();
+              if (rafId !== null) {
+                window.cancelAnimationFrame(rafId);
+                rafId = null;
+              }
+              return origDisconnect();
+            };
+            return ro;
+          };
+          window.ResizeObserver.prototype = NativeRO.prototype;
+        }
+        window.addEventListener(
+          'error',
+          function (event) {
+            var msg = (event && event.message) || '';
+            if (
+              msg.indexOf('ResizeObserver loop completed with undelivered notifications') !== -1 ||
+              msg.indexOf('ResizeObserver loop limit exceeded') !== -1
+            ) {
+              event.stopImmediatePropagation();
+              event.preventDefault();
+            }
+          },
+          true
+        );
+      })();
+    </script>
+    <title>StudyPilot — AI Student Planner</title>
+    <meta name="description" content="AI-powered student planner with adaptive scheduling, YouTube lecture chunking, smart notes, daily practice sets, and deadline reminders." />
+    <meta property="og:title" content="StudyPilot — AI Student Planner" />
+    <meta property="og:description" content="AI-powered student planner with adaptive scheduling, YouTube lecture chunking, smart notes, daily practice sets, and deadline reminders." />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
+

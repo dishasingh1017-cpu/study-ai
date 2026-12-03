@@ -1,0 +1,250 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Student profile, language preferences, study capacity, reminder offsets, and notification settings.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "email": { "type": "string", "format": "email", "maxLength": 160 },
+        "language": { "type": "string", "enum": ["english", "hinglish", "both"] },
+        "voiceLang": { "type": "string", "enum": ["en-IN", "hi-IN"] },
+        "notesLang": { "type": "string", "enum": ["english", "hinglish"] },
+        "dailyHours": { "type": "number" },
+        "theme": { "type": "string", "enum": ["light", "dark"] },
+        "onboarded": { "type": "boolean" },
+        "notificationsEnabled": { "type": "boolean" },
+        "fcmToken": { "type": "string", "maxLength": 512 },
+        "reminderOffsets": { "type": "object" },
+        "streakDays": { "type": "number" },
+        "lastActiveDateIST": { "type": "string", "maxLength": 20 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "uid",
+        "name",
+        "email",
+        "language",
+        "voiceLang",
+        "notesLang",
+        "dailyHours",
+        "theme",
+        "onboarded",
+        "notificationsEnabled",
+        "reminderOffsets",
+        "streakDays",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Task": {
+      "title": "Task",
+      "description": "Student task (assignment, quiz, course, lecture, custom) with scheduled IST slots and reminders.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "type": { "type": "string", "enum": ["assignment", "quiz", "course", "lecture", "custom"] },
+        "title": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "courseName": { "type": "string", "maxLength": 120 },
+        "description": { "type": "string", "maxLength": 2000 },
+        "deadline": { "type": "string", "maxLength": 64 },
+        "scheduledSlots": { "type": "array" },
+        "status": { "type": "string", "enum": ["pending", "done", "missed"] },
+        "youtubeUrl": { "type": "string", "maxLength": 512 },
+        "videoTitle": { "type": "string", "maxLength": 200 },
+        "totalUnits": { "type": "number" },
+        "completedUnits": { "type": "number" },
+        "remainingMinutes": { "type": "number" },
+        "reminders": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "userId",
+        "type",
+        "title",
+        "deadline",
+        "scheduledSlots",
+        "status",
+        "remainingMinutes",
+        "reminders",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Note": {
+      "title": "Note",
+      "description": "Structured point-wise study notes and interactive flashcards generated from YouTube lectures or topics.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "taskId": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "videoUrl": { "type": "string", "maxLength": 512 },
+        "summary": { "type": "string", "maxLength": 4000 },
+        "keyPoints": { "type": "array" },
+        "formulasAndDefinitions": { "type": "array" },
+        "flashcards": { "type": "array" },
+        "content": { "type": "string", "maxLength": 40000 },
+        "language": { "type": "string", "enum": ["english", "hinglish"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "userId",
+        "title",
+        "summary",
+        "keyPoints",
+        "formulasAndDefinitions",
+        "flashcards",
+        "content",
+        "language",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "PracticeSet": {
+      "title": "PracticeSet",
+      "description": "Daily MCQ and short-question practice set generated from saved notes.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "noteId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "noteTitle": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "date": { "type": "string", "minLength": 8, "maxLength": 20 },
+        "questions": { "type": "array" },
+        "score": { "type": "number" },
+        "completedAt": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "noteId", "noteTitle", "date", "questions", "createdAt", "updatedAt"]
+    },
+    "AvailabilityBlock": {
+      "title": "AvailabilityBlock",
+      "description": "Student busy or extra-free time block used by deterministic scheduling.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "start": { "type": "string", "minLength": 10, "maxLength": 64 },
+        "end": { "type": "string", "minLength": 10, "maxLength": 64 },
+        "kind": { "type": "string", "enum": ["busy", "free"] },
+        "reason": { "type": "string", "maxLength": 200 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "start", "end", "kind", "createdAt"]
+    },
+    "AppNotification": {
+      "title": "AppNotification",
+      "description": "Deadline reminder, missed-task alert, or system notification for a student.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "taskId": { "type": "string", "maxLength": 128 },
+        "kind": { "type": "string", "enum": ["reminder", "missed", "system"] },
+        "title": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "body": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "actionLabel": { "type": "string", "maxLength": 60 },
+        "read": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "kind", "title", "body", "read", "createdAt", "updatedAt"]
+    },
+    "ChatSession": {
+      "title": "ChatSession",
+      "description": "Persistent AI Assistant conversation session belonging to a student.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "messages": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "title", "messages", "createdAt", "updatedAt"]
+    },
+    "AiModelsConfig": {
+      "title": "AiModelsConfig",
+      "description": "Nexus AI model discovery scores, per-role fallback chains, health status, and lastChecked timestamp.",
+      "type": "object",
+      "properties": {
+        "overallStatus": { "type": "string", "enum": ["Healthy", "Slow", "Unavailable"] },
+        "activeModel": { "type": "string", "maxLength": 160 },
+        "roleChains": { "type": "object" },
+        "models": { "type": "object" },
+        "lastChecked": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["overallStatus", "activeModel", "roleChains", "models", "lastChecked"]
+    },
+    "VideoCache": {
+      "title": "VideoCache",
+      "description": "Cached YouTube video metadata (title and duration) keyed by 11-character videoId to minimize YouTube Data API quota usage.",
+      "type": "object",
+      "properties": {
+        "videoId": { "type": "string", "minLength": 11, "maxLength": 11, "pattern": "^[a-zA-Z0-9_\\-]{11}$" },
+        "url": { "type": "string", "minLength": 10, "maxLength": 200 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "channelTitle": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "durationMinutes": { "type": "number" },
+        "thumbnailUrl": { "type": "string", "maxLength": 300 },
+        "source": { "type": "string", "enum": ["youtube_data_api_v3", "oembed_fallback", "manual"] },
+        "cachedByUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "videoId",
+        "url",
+        "title",
+        "channelTitle",
+        "durationMinutes",
+        "thumbnailUrl",
+        "source",
+        "cachedByUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private student profile documents containing preferences and PII (email)."
+    },
+    "/tasks/{taskId}": {
+      "schema": { "$ref": "#/entities/Task" },
+      "description": "Student tasks owned by userId."
+    },
+    "/notes/{noteId}": {
+      "schema": { "$ref": "#/entities/Note" },
+      "description": "Saved study notes and flashcards owned by userId."
+    },
+    "/practiceSets/{practiceSetId}": {
+      "schema": { "$ref": "#/entities/PracticeSet" },
+      "description": "Practice quiz sets owned by userId."
+    },
+    "/availabilityBlocks/{blockId}": {
+      "schema": { "$ref": "#/entities/AvailabilityBlock" },
+      "description": "Busy/free schedule overrides owned by userId."
+    },
+    "/notifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/AppNotification" },
+      "description": "In-app and push reminder notifications owned by userId."
+    },
+    "/chatSessions/{sessionId}": {
+      "schema": { "$ref": "#/entities/ChatSession" },
+      "description": "Persistent AI Assistant chat sessions owned by userId."
+    },
+    "/config/aiModels": {
+      "schema": { "$ref": "#/entities/AiModelsConfig" },
+      "description": "Read-only Nexus AI health status and active model config (writable only by Cloud Functions)."
+    },
+    "/videos/{videoId}": {
+      "schema": { "$ref": "#/entities/VideoCache" },
+      "description": "Shared YouTube video title & duration cache keyed by 11-character videoId."
+    }
+  }
+}

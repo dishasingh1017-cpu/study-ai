@@ -1,0 +1,527 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net (Default Deny Catch-All)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // -------------------- Global Primitives --------------------
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isEmailVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidVideoId(id) {
+      return id is string && id.size() == 11 && id.matches('^[a-zA-Z0-9_\\-]{11}$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isOwner(ownerUid) {
+      return isSignedIn() && request.auth.uid == ownerUid;
+    }
+
+    function isBoundedString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isOptionalBoundedString(data, field, maxLen) {
+      return !(field in data) || data[field] == null || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    // -------------------- Entity Validation Blueprints --------------------
+    function isValidUserProfile(data) {
+      return data.keys().hasAll([
+          'uid',
+          'name',
+          'email',
+          'language',
+          'voiceLang',
+          'notesLang',
+          'dailyHours',
+          'theme',
+          'onboarded',
+          'notificationsEnabled',
+          'reminderOffsets',
+          'streakDays',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid',
+          'name',
+          'email',
+          'language',
+          'voiceLang',
+          'notesLang',
+          'dailyHours',
+          'theme',
+          'onboarded',
+          'notificationsEnabled',
+          'fcmToken',
+          'reminderOffsets',
+          'streakDays',
+          'lastActiveDateIST',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.uid)
+        && data.uid == request.auth.uid
+        && isBoundedString(data.name, 1, 80)
+        && isBoundedString(data.email, 3, 160)
+        && data.language in ['english', 'hinglish', 'both']
+        && data.voiceLang in ['en-IN', 'hi-IN']
+        && data.notesLang in ['english', 'hinglish']
+        && data.dailyHours is number && data.dailyHours >= 0.5 && data.dailyHours <= 16
+        && data.theme in ['light', 'dark']
+        && data.onboarded is bool
+        && data.notificationsEnabled is bool
+        && isOptionalBoundedString(data, 'fcmToken', 512)
+        && data.reminderOffsets is map
+        && data.reminderOffsets.keys().hasAll(['assignment', 'quiz', 'course', 'lecture', 'custom'])
+        && data.reminderOffsets.keys().hasOnly(['assignment', 'quiz', 'course', 'lecture', 'custom'])
+        && data.reminderOffsets.assignment is list && data.reminderOffsets.assignment.size() <= 10
+        && data.reminderOffsets.quiz is list && data.reminderOffsets.quiz.size() <= 10
+        && data.reminderOffsets.course is list && data.reminderOffsets.course.size() <= 10
+        && data.reminderOffsets.lecture is list && data.reminderOffsets.lecture.size() <= 10
+        && data.reminderOffsets.custom is list && data.reminderOffsets.custom.size() <= 10
+        && data.streakDays is number && data.streakDays >= 0 && data.streakDays <= 10000
+        && isOptionalBoundedString(data, 'lastActiveDateIST', 20)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTask(data) {
+      return data.keys().hasAll([
+          'userId',
+          'type',
+          'title',
+          'deadline',
+          'scheduledSlots',
+          'status',
+          'remainingMinutes',
+          'reminders',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId',
+          'type',
+          'title',
+          'courseName',
+          'description',
+          'deadline',
+          'scheduledSlots',
+          'status',
+          'youtubeUrl',
+          'videoTitle',
+          'totalUnits',
+          'completedUnits',
+          'remainingMinutes',
+          'reminders',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.userId)
+        && data.userId == request.auth.uid
+        && data.type in ['assignment', 'quiz', 'course', 'lecture', 'custom']
+        && isBoundedString(data.title, 1, 160)
+        && isOptionalBoundedString(data, 'courseName', 120)
+        && isOptionalBoundedString(data, 'description', 2000)
+        && isBoundedString(data.deadline, 10, 64)
+        && data.scheduledSlots is list && data.scheduledSlots.size() <= 120
+        && (data.scheduledSlots.size() == 0 || data.scheduledSlots[0] is map)
+        && data.status in ['pending', 'done', 'missed']
+        && isOptionalBoundedString(data, 'youtubeUrl', 512)
+        && isOptionalBoundedString(data, 'videoTitle', 200)
+        && (!('totalUnits' in data) || data.totalUnits == null || (data.totalUnits is number && data.totalUnits >= 0 && data.totalUnits <= 500))
+        && (!('completedUnits' in data) || data.completedUnits == null || (data.completedUnits is number && data.completedUnits >= 0 && data.completedUnits <= 500))
+        && data.remainingMinutes is number && data.remainingMinutes >= 0 && data.remainingMinutes <= 20000
+        && data.reminders is list && data.reminders.size() <= 20
+        && (data.reminders.size() == 0 || data.reminders[0] is map)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidNote(data) {
+      return data.keys().hasAll([
+          'userId',
+          'title',
+          'summary',
+          'keyPoints',
+          'formulasAndDefinitions',
+          'flashcards',
+          'content',
+          'language',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId',
+          'taskId',
+          'title',
+          'videoUrl',
+          'summary',
+          'keyPoints',
+          'formulasAndDefinitions',
+          'flashcards',
+          'content',
+          'language',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.userId)
+        && data.userId == request.auth.uid
+        && isOptionalBoundedString(data, 'taskId', 128)
+        && isBoundedString(data.title, 1, 200)
+        && isOptionalBoundedString(data, 'videoUrl', 512)
+        && isBoundedString(data.summary, 0, 4000)
+        && data.keyPoints is list && data.keyPoints.size() <= 40
+        && (data.keyPoints.size() == 0 || data.keyPoints[0] is string)
+        && data.formulasAndDefinitions is list && data.formulasAndDefinitions.size() <= 40
+        && (data.formulasAndDefinitions.size() == 0 || data.formulasAndDefinitions[0] is string)
+        && data.flashcards is list && data.flashcards.size() <= 30
+        && (data.flashcards.size() == 0 || data.flashcards[0] is map)
+        && isBoundedString(data.content, 0, 40000)
+        && data.language in ['english', 'hinglish']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPracticeSet(data) {
+      return data.keys().hasAll([
+          'userId',
+          'noteId',
+          'noteTitle',
+          'date',
+          'questions',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId',
+          'noteId',
+          'noteTitle',
+          'date',
+          'questions',
+          'score',
+          'completedAt',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.userId)
+        && data.userId == request.auth.uid
+        && isBoundedString(data.noteId, 1, 128)
+        && isBoundedString(data.noteTitle, 1, 200)
+        && isBoundedString(data.date, 8, 20)
+        && data.questions is list && data.questions.size() >= 1 && data.questions.size() <= 20
+        && data.questions[0] is map
+        && (!('score' in data) || data.score == null || (data.score is number && data.score >= 0 && data.score <= 100))
+        && isOptionalBoundedString(data, 'completedAt', 64)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAvailabilityBlock(data) {
+      return data.keys().hasAll(['userId', 'start', 'end', 'kind', 'createdAt'])
+        && data.keys().hasOnly(['userId', 'start', 'end', 'kind', 'reason', 'createdAt'])
+        && isValidId(data.userId)
+        && data.userId == request.auth.uid
+        && isBoundedString(data.start, 10, 64)
+        && isBoundedString(data.end, 10, 64)
+        && data.kind in ['busy', 'free']
+        && isOptionalBoundedString(data, 'reason', 200)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidNotification(data) {
+      return data.keys().hasAll(['userId', 'kind', 'title', 'body', 'read', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'taskId', 'kind', 'title', 'body', 'actionLabel', 'read', 'createdAt', 'updatedAt'])
+        && isValidId(data.userId)
+        && data.userId == request.auth.uid
+        && isOptionalBoundedString(data, 'taskId', 128)
+        && data.kind in ['reminder', 'missed', 'system']
+        && isBoundedString(data.title, 1, 160)
+        && isBoundedString(data.body, 1, 500)
+        && isOptionalBoundedString(data, 'actionLabel', 60)
+        && data.read is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidChatSession(data) {
+      return data.keys().hasAll(['userId', 'title', 'messages', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'title', 'messages', 'createdAt', 'updatedAt'])
+        && isValidId(data.userId)
+        && data.userId == request.auth.uid
+        && isBoundedString(data.title, 1, 120)
+        && data.messages is list && data.messages.size() <= 100
+        && (data.messages.size() == 0 || data.messages[0] is map)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidVideoCache(data, expectedVideoId) {
+      return data.keys().hasAll([
+          'videoId',
+          'url',
+          'title',
+          'channelTitle',
+          'durationMinutes',
+          'thumbnailUrl',
+          'source',
+          'cachedByUid',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'videoId',
+          'url',
+          'title',
+          'channelTitle',
+          'durationMinutes',
+          'thumbnailUrl',
+          'source',
+          'cachedByUid',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidVideoId(data.videoId)
+        && data.videoId == expectedVideoId
+        && isBoundedString(data.url, 10, 200)
+        && isBoundedString(data.title, 1, 200)
+        && isBoundedString(data.channelTitle, 1, 120)
+        && data.durationMinutes is number && data.durationMinutes >= 1 && data.durationMinutes <= 1440
+        && isBoundedString(data.thumbnailUrl, 0, 300)
+        && data.source in ['youtube_data_api_v3', 'oembed_fallback', 'manual']
+        && isValidId(data.cachedByUid)
+        && data.cachedByUid == request.auth.uid
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // -------------------- Collections --------------------
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isEmailVerified()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming())
+        && incoming().uid == userId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isEmailVerified()
+        && isValidId(userId)
+        && isValidUserProfile(incoming())
+        && isOwner(userId)
+        && incoming().uid == existing().uid
+        && incoming().email == existing().email
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'name',
+          'language',
+          'voiceLang',
+          'notesLang',
+          'dailyHours',
+          'theme',
+          'onboarded',
+          'notificationsEnabled',
+          'fcmToken',
+          'reminderOffsets',
+          'streakDays',
+          'lastActiveDateIST',
+          'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    match /tasks/{taskId} {
+      allow get: if isValidId(taskId) && isOwner(existing().userId);
+      allow list: if isSignedIn() && existing().userId == request.auth.uid;
+      allow create: if isEmailVerified()
+        && isValidId(taskId)
+        && isValidTask(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isEmailVerified()
+        && isValidId(taskId)
+        && isValidTask(incoming())
+        && isOwner(existing().userId)
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'title',
+          'courseName',
+          'description',
+          'deadline',
+          'scheduledSlots',
+          'status',
+          'youtubeUrl',
+          'videoTitle',
+          'totalUnits',
+          'completedUnits',
+          'remainingMinutes',
+          'reminders',
+          'updatedAt'
+        ]);
+      allow delete: if isEmailVerified() && isValidId(taskId) && isOwner(existing().userId);
+    }
+
+    match /notes/{noteId} {
+      allow get: if isValidId(noteId) && isOwner(existing().userId);
+      allow list: if isSignedIn() && existing().userId == request.auth.uid;
+      allow create: if isEmailVerified()
+        && isValidId(noteId)
+        && isValidNote(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isEmailVerified()
+        && isValidId(noteId)
+        && isValidNote(incoming())
+        && isOwner(existing().userId)
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'title',
+          'summary',
+          'keyPoints',
+          'formulasAndDefinitions',
+          'flashcards',
+          'content',
+          'language',
+          'updatedAt'
+        ]);
+      allow delete: if isEmailVerified() && isValidId(noteId) && isOwner(existing().userId);
+    }
+
+    match /practiceSets/{practiceSetId} {
+      allow get: if isValidId(practiceSetId) && isOwner(existing().userId);
+      allow list: if isSignedIn() && existing().userId == request.auth.uid;
+      allow create: if isEmailVerified()
+        && isValidId(practiceSetId)
+        && isValidPracticeSet(incoming())
+        && (!('score' in incoming()) || incoming().score == null)
+        && (!('completedAt' in incoming()) || incoming().completedAt == null)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isEmailVerified()
+        && isValidId(practiceSetId)
+        && isValidPracticeSet(incoming())
+        && isOwner(existing().userId)
+        && incoming().userId == existing().userId
+        && incoming().noteId == existing().noteId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        // Terminal state lock: once completed/scored, no further updates permitted
+        && (!('score' in existing()) || existing().score == null)
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'questions',
+          'score',
+          'completedAt',
+          'updatedAt'
+        ]);
+      allow delete: if isEmailVerified() && isValidId(practiceSetId) && isOwner(existing().userId);
+    }
+
+    match /availabilityBlocks/{blockId} {
+      allow get: if isValidId(blockId) && isOwner(existing().userId);
+      allow list: if isSignedIn() && existing().userId == request.auth.uid;
+      allow create: if isEmailVerified()
+        && isValidId(blockId)
+        && isValidAvailabilityBlock(incoming())
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isEmailVerified() && isValidId(blockId) && isOwner(existing().userId);
+    }
+
+    match /notifications/{notificationId} {
+      allow get: if isValidId(notificationId) && isOwner(existing().userId);
+      allow list: if isSignedIn() && existing().userId == request.auth.uid;
+      allow create: if isEmailVerified()
+        && isValidId(notificationId)
+        && isValidNotification(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isEmailVerified()
+        && isValidId(notificationId)
+        && isValidNotification(incoming())
+        && isOwner(existing().userId)
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['read', 'updatedAt']);
+      allow delete: if isEmailVerified() && isValidId(notificationId) && isOwner(existing().userId);
+    }
+
+    match /chatSessions/{sessionId} {
+      allow get: if isValidId(sessionId) && isOwner(existing().userId);
+      allow list: if isSignedIn() && existing().userId == request.auth.uid;
+      allow create: if isEmailVerified()
+        && isValidId(sessionId)
+        && isValidChatSession(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isEmailVerified()
+        && isValidId(sessionId)
+        && isValidChatSession(incoming())
+        && isOwner(existing().userId)
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'messages', 'updatedAt']);
+      allow delete: if isEmailVerified() && isValidId(sessionId) && isOwner(existing().userId);
+    }
+
+    match /videos/{videoId} {
+      allow get: if isSignedIn() && isValidVideoId(videoId);
+      allow list: if false;
+      allow create: if isEmailVerified()
+        && isValidVideoId(videoId)
+        && isValidVideoCache(incoming(), videoId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isEmailVerified()
+        && isValidVideoId(videoId)
+        && isValidVideoCache(incoming(), videoId)
+        && isOwner(existing().cachedByUid)
+        && incoming().videoId == existing().videoId
+        && incoming().url == existing().url
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'title',
+          'channelTitle',
+          'durationMinutes',
+          'thumbnailUrl',
+          'source',
+          'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    match /config/aiModels {
+      allow get: if isSignedIn();
+      allow list: if false;
+      allow create, update, delete: if false;
+    }
+  }
+}

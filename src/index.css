@@ -1,0 +1,128 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --sp-bg: #F7F8FA;
+    --sp-surface: #FFFFFF;
+    --sp-text: #1F2937;
+    --sp-muted: #6B7280;
+    --sp-border: #E5E7EB;
+    --sp-accent: #3F7D7A;
+    --sp-accent-hover: #346865;
+    --sp-secondary: #475569;
+    --sp-done: #5B8C6A;
+    --sp-pending: #C9A227;
+    --sp-missed: #B5656A;
+  }
+
+  .dark {
+    --sp-bg: #111827;
+    --sp-surface: #1F2937;
+    --sp-text: #F3F4F6;
+    --sp-muted: #9CA3AF;
+    --sp-border: #374151;
+    --sp-accent: #529995;
+    --sp-accent-hover: #64ACA8;
+    --sp-secondary: #94A3B8;
+    --sp-done: #6FA37E;
+    --sp-pending: #D9B443;
+    --sp-missed: #CA7B80;
+  }
+
+  html {
+    font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    background-color: var(--sp-bg);
+    color: var(--sp-text);
+    scrollbar-gutter: stable;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  body {
+    background-color: var(--sp-bg);
+    color: var(--sp-text);
+    margin: 0;
+  }
+
+  .font-mono, .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+/* FullCalendar sober theme integration */
+.sp-calendar .fc {
+  --fc-border-color: var(--sp-border);
+  --fc-page-bg-color: var(--sp-surface);
+  --fc-neutral-bg-color: var(--sp-bg);
+  --fc-list-event-hover-bg-color: var(--sp-bg);
+  --fc-today-bg-color: rgba(63, 125, 122, 0.06);
+  --fc-now-indicator-color: var(--sp-accent);
+  font-family: 'Inter', sans-serif;
+  font-size: 0.875rem;
+}
+
+.dark .sp-calendar .fc {
+  --fc-today-bg-color: rgba(82, 153, 149, 0.1);
+}
+
+.sp-calendar .fc .fc-toolbar-title {
+  font-size: 1.05rem;
+  font-weight: 600;
+  color: var(--sp-text);
+}
+
+.sp-calendar .fc .fc-button {
+  background-color: var(--sp-surface);
+  border: 1px solid var(--sp-border);
+  color: var(--sp-text);
+  font-size: 0.8125rem;
+  font-weight: 500;
+  padding: 0.4rem 0.75rem;
+  border-radius: 8px;
+  box-shadow: none;
+  text-transform: capitalize;
+  transition: background-color 150ms ease, border-color 150ms ease;
+}
+
+.sp-calendar .fc .fc-button:hover {
+  background-color: var(--sp-bg);
+  border-color: var(--sp-border);
+  color: var(--sp-text);
+}
+
+.sp-calendar .fc .fc-button-primary:not(:disabled).fc-button-active,
+.sp-calendar .fc .fc-button-primary:not(:disabled):active {
+  background-color: var(--sp-accent);
+  border-color: var(--sp-accent);
+  color: #FFFFFF;
+}
+
+.sp-calendar .fc .fc-col-header-cell-cushion,
+.sp-calendar .fc .fc-daygrid-day-number,
+.sp-calendar .fc .fc-timegrid-slot-label-cushion {
+  color: var(--sp-muted);
+  font-variant-numeric: tabular-nums;
+  font-weight: 500;
+}
+
+.sp-calendar .fc .fc-event {
+  border-radius: 6px;
+  border-width: 1px;
+  padding: 2px 5px;
+  font-size: 0.75rem;
+  font-weight: 500;
+  cursor: grab;
+}
+
+.sp-calendar .fc .fc-event:active {
+  cursor: grabbing;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

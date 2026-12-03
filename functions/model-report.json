@@ -1,0 +1,141 @@
+{
+  "overallStatus": "Healthy",
+  "activeModel": "gemma-4-e2b",
+  "roleChains": {
+    "chat_intent": [
+      "gemma-4-e2b"
+    ],
+    "notes": [
+      "gemma-4-e2b"
+    ],
+    "practice": [
+      "gemma-4-e2b"
+    ]
+  },
+  "models": {
+    "gemma-4-e2b": {
+      "modelId": "gemma-4-e2b",
+      "score": 99,
+      "supportsTools": true,
+      "basicReplyOk": true,
+      "hinglishOk": true,
+      "jsonSuccessRate": 100,
+      "practiceOk": true,
+      "longNotesOk": true,
+      "avgLatencyMs": 864,
+      "passed": true
+    },
+    "gemini-3.1-flash-lite-image": {
+      "modelId": "gemini-3.1-flash-lite-image",
+      "score": 0,
+      "supportsTools": false,
+      "basicReplyOk": false,
+      "hinglishOk": false,
+      "jsonSuccessRate": 0,
+      "practiceOk": false,
+      "longNotesOk": false,
+      "avgLatencyMs": 15000,
+      "passed": false
+    },
+    "gemini-3.1-flash-lite": {
+      "modelId": "gemini-3.1-flash-lite",
+      "score": 0,
+      "supportsTools": false,
+      "basicReplyOk": false,
+      "hinglishOk": false,
+      "jsonSuccessRate": 0,
+      "practiceOk": false,
+      "longNotesOk": false,
+      "avgLatencyMs": 15000,
+      "passed": false
+    },
+    "mistral-7b-instruct": {
+      "modelId": "mistral-7b-instruct",
+      "score": 0,
+      "supportsTools": false,
+      "basicReplyOk": false,
+      "hinglishOk": false,
+      "jsonSuccessRate": 0,
+      "practiceOk": false,
+      "longNotesOk": false,
+      "avgLatencyMs": 15000,
+      "passed": false
+    },
+    "nova-micro": {
+      "modelId": "nova-micro",
+      "score": 0,
+      "supportsTools": false,
+      "basicReplyOk": false,
+      "hinglishOk": false,
+      "jsonSuccessRate": 0,
+      "practiceOk": false,
+      "longNotesOk": false,
+      "avgLatencyMs": 15000,
+      "passed": false
+    },
+    "polly-standard": {
+      "modelId": "polly-standard",
+      "score": 0,
+      "supportsTools": false,
+      "basicReplyOk": false,
+      "hinglishOk": false,
+      "jsonSuccessRate": 0,
+      "practiceOk": false,
+      "longNotesOk": false,
+      "avgLatencyMs": 15000,
+      "passed": false
+    },
+    "claude-haiku-5-5": {
+      "modelId": "claude-haiku-5-5",
+      "score": 0,
+      "supportsTools": false,
+      "basicReplyOk": false,
+      "hinglishOk": false,
+      "jsonSuccessRate": 0,
+      "practiceOk": false,
+      "longNotesOk": false,
+      "avgLatencyMs": 15000,
+      "passed": false
+    },
+    "gpt-6-luna": {
+      "modelId": "gpt-6-luna",
+      "score": 0,
+      "supportsTools": false,
+      "basicReplyOk": false,
+      "hinglishOk": false,
+      "jsonSuccessRate": 0,
+      "practiceOk": false,
+      "longNotesOk": false,
+      "avgLatencyMs": 15000,
+      "passed": false
+    },
+    "gpt-5-nano": {
+      "modelId": "gpt-5-nano",
+      "score": 0,
+      "supportsTools": false,
+      "basicReplyOk": false,
+      "hinglishOk": false,
+      "jsonSuccessRate": 0,
+      "practiceOk": false,
+      "longNotesOk": false,
+      "avgLatencyMs": 15000,
+      "passed": false
+    },
+    "llama3-8b-instruct": {
+      "modelId": "llama3-8b-instruct",
+      "score": 0,
+      "supportsTools": false,
+      "basicReplyOk": false,
+      "hinglishOk": false,
+      "jsonSuccessRate": 0,
+      "practiceOk": false,
+      "longNotesOk": false,
+      "avgLatencyMs": 15000,
+      "passed": false
+    }
+  },
+  "lastChecked": "2026-12-03T01:32:05.424Z",
+  "discoverySource": "api",
+  "discoveryMessage": "Discovered 10 chat model(s) from Nexus /models (primary base URL).",
+  "authError": false
+}

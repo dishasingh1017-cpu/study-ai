@@ -505,7 +505,7 @@ export interface CallAIParams<TJson = unknown> {
   messages: NexusMessage[];
   tools?: NexusToolDefinition[];
   jsonSchema?: string;
-  zodSchema?: z.ZodType<TJson>;
+  zodSchema?: { parse: (data: unknown) => TJson };
   temperature?: number;
   timeoutMs?: number;
 }
@@ -562,7 +562,45 @@ export async function callAI<TJson = unknown>(
         timeoutMs: params.timeoutMs,
       });
 
-      if (params.zodSchema && !shouldUseTools) {
+      if (params.zodSchema) {
+        if (shouldUseTools && firstTry.toolCalls.length > 0) {
+          try {
+            const parsedTool = params.zodSchema.parse(firstTry.toolCalls[0].args);
+            recordModelSuccess(modelId);
+            return {
+              ...firstTry,
+              modelUsed: modelId,
+              parsedJson: parsedTool,
+            };
+          } catch (toolParseErr) {
+            // Fall back to a single JSON-mode retry without tools if tool args fail schema validation
+            const retryMessages: NexusMessage[] = [
+              ...params.messages,
+              {
+                role: 'user',
+                content: `Your previous tool call arguments failed validation (${toolParseErr instanceof Error ? toolParseErr.message : 'schema error'}). Return ONLY valid raw JSON matching the requested schema.`,
+              },
+            ];
+            const secondTry = await invokeSingleModel({
+              modelId,
+              system: params.system,
+              messages: retryMessages,
+              useTools: false,
+              jsonSchemaDescription: params.jsonSchema,
+              temperature: 0.1,
+              timeoutMs: params.timeoutMs,
+            });
+            const retryJson = extractJsonSubstring(secondTry.text);
+            const parsedRetry = params.zodSchema.parse(JSON.parse(retryJson));
+            recordModelSuccess(modelId);
+            return {
+              ...secondTry,
+              modelUsed: modelId,
+              parsedJson: parsedRetry,
+            };
+          }
+        }
+
         try {
           const jsonText = extractJsonSubstring(firstTry.text);
           const parsed = params.zodSchema.parse(JSON.parse(jsonText));

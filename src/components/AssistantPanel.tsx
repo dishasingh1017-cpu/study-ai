@@ -20,6 +20,7 @@ import {
   Search,
   PanelLeftClose,
   PanelLeftOpen,
+  RotateCcw,
 } from 'lucide-react';
 import { apiRequest } from '../services/api';
 import {
@@ -111,10 +112,23 @@ export function AssistantPanel({
   const [draftActions, setDraftActions] = useState<Record<string, ProposedAction[]>>({});
   const [listening, setListening] = useState(false);
   const [aiStatus, setAiStatus] = useState<AiStatusInfo | null>(null);
+  const [failedPrompt, setFailedPrompt] = useState<{ messageId: string; prompt: string } | null>(null);
 
   const recognitionRef = useRef<SpeechRecognitionInstance | null>(null);
+  const requestAbortRef = useRef<AbortController | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    return () => {
+      try {
+        recognitionRef.current?.stop();
+      } catch {
+        // Ignore mic cleanup errors
+      }
+      requestAbortRef.current?.abort();
+    };
+  }, []);
 
   useEffect(() => {
     if (!user) return;
@@ -172,6 +186,8 @@ export function AssistantPanel({
     setActiveSessionId(session.id);
     setMessages(session.messages);
     setEditingMessageId(null);
+    setDraftActions({});
+    setFailedPrompt(null);
     setHistoryOpen(false);
   };
 
@@ -179,6 +195,8 @@ export function AssistantPanel({
     setActiveSessionId(null);
     setMessages([]);
     setEditingMessageId(null);
+    setDraftActions({});
+    setFailedPrompt(null);
     setHistoryOpen(false);
   };
 
@@ -209,6 +227,7 @@ export function AssistantPanel({
     if (!content || sending) return;
     if (!textOverride) setInput('');
 
+    setFailedPrompt(null);
     const userMsg: ChatMessage = {
       id: `msg_${Date.now()}_u`,
       role: 'user',
@@ -219,6 +238,9 @@ export function AssistantPanel({
     const historySnapshot = [...messages, userMsg];
     setMessages(historySnapshot);
     setSending(true);
+
+    const controller = new AbortController();
+    requestAbortRef.current = controller;
 
     try {
       // Check Firestore video cache first if chat message contains a YouTube URL
@@ -255,6 +277,7 @@ export function AssistantPanel({
         } | null;
       }>('/api/assistant/plan', {
         method: 'POST',
+        signal: controller.signal,
         body: JSON.stringify({
           message: content,
           history: messages.slice(-6).map((m) => ({ role: m.role, text: m.text })),
@@ -304,6 +327,12 @@ export function AssistantPanel({
         }));
       }
 
+      // Do not pollute saved Firestore chat history with temporary AI-unavailable error replies
+      if (res.unavailable) {
+        setFailedPrompt({ messageId: assistantMsg.id, prompt: content });
+        return;
+      }
+
       const sessionTitle =
         sessions.find((s) => s.id === activeSessionId)?.title ||
         (content.length > 48 ? `${content.slice(0, 45).trimEnd()}...` : content);
@@ -325,15 +354,27 @@ export function AssistantPanel({
         updatedAt: new Date().toISOString(),
       };
       setSessions((prev) => [updatedSession, ...prev.filter((s) => s.id !== savedId)]);
-    } catch {
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        setInput((prev) => prev || content);
+        return;
+      }
+      const errId = `msg_${Date.now()}_err`;
       const fallbackMsg: ChatMessage = {
-        id: `msg_${Date.now()}_err`,
+        id: errId,
         role: 'assistant',
-        text: 'Assistant is taking a short break, you can still add tasks manually.',
+        text:
+          err instanceof Error && err.message
+            ? `${err.message} You can still add tasks manually or retry.`
+            : 'Assistant is taking a short break, you can still add tasks manually.',
         createdAt: new Date().toISOString(),
       };
       setMessages((prev) => [...prev, fallbackMsg]);
+      setFailedPrompt({ messageId: errId, prompt: content });
     } finally {
+      if (requestAbortRef.current === controller) {
+        requestAbortRef.current = null;
+      }
       setSending(false);
     }
   };
@@ -341,19 +382,14 @@ export function AssistantPanel({
   const handlePlanDecision = async (messageId: string, decision: 'confirm' | 'cancel') => {
     if (!user) return;
     setConfirmingId(messageId);
+    const msg = messages.find((m) => m.id === messageId);
+    const actionsToSubmit = draftActions[messageId] ?? msg?.proposedPlan?.actions ?? [];
+    const succeededActionIds = new Set<string>();
+
     try {
-      const msg = messages.find((m) => m.id === messageId);
-      const actionsToSubmit = draftActions[messageId] ?? msg?.proposedPlan?.actions ?? [];
-      let appliedSummary: string[] = [];
+      const appliedSummary: string[] = [];
 
       if (decision === 'confirm') {
-        appliedSummary = await applyConfirmedPlanActions({
-          user,
-          tasks,
-          actions: actionsToSubmit,
-        });
-
-        // Also fulfill generate_notes / generate_practice_set actions if confirmed
         for (const act of actionsToSubmit.filter((a) => a.enabled)) {
           if (act.tool === 'generate_notes') {
             const title = String(act.args?.title ?? 'Study Note');
@@ -384,26 +420,49 @@ export function AssistantPanel({
             } else if (res.message) {
               showToast(res.message, 'info');
             }
+            succeededActionIds.add(act.id);
           } else if (act.tool === 'generate_practice_set') {
+            const topicHint =
+              typeof act.args?.topicHint === 'string' ? act.args.topicHint.trim().toLowerCase() : '';
             const targetNote =
-              notes.find((n) => n.id === act.args?.noteId) ?? notes[0];
-            if (targetNote) {
-              const res = await apiRequest<{ questions: PracticeQuestion[] }>('/api/practice/generate', {
-                method: 'POST',
-                body: JSON.stringify({
-                  noteTitle: targetNote.title,
-                  noteContent: `${targetNote.summary}\n\n${targetNote.keyPoints.join('\n')}\n\n${targetNote.content}`,
-                  language: targetNote.language,
-                }),
-              });
-              await createPracticeSetDoc({
-                userId: user.uid,
-                noteId: targetNote.id,
-                noteTitle: targetNote.title,
-                questions: res.questions,
-              });
-              appliedSummary.push(`Created practice set from "${targetNote.title}"`);
+              notes.find((n) => n.id === act.args?.noteId) ??
+              (topicHint
+                ? notes.find(
+                    (n) =>
+                      n.title.toLowerCase().includes(topicHint) ||
+                      n.summary.toLowerCase().includes(topicHint),
+                  )
+                : undefined) ??
+              notes[0];
+            if (!targetNote) {
+              showToast('Save a study note first before generating a practice set.', 'info');
+              succeededActionIds.add(act.id);
+              continue;
             }
+            const res = await apiRequest<{ questions: PracticeQuestion[] }>('/api/practice/generate', {
+              method: 'POST',
+              body: JSON.stringify({
+                noteTitle: targetNote.title,
+                noteContent: `${targetNote.summary}\n\n${targetNote.keyPoints.join('\n')}\n\n${targetNote.content}`,
+                language: targetNote.language,
+              }),
+            });
+            await createPracticeSetDoc({
+              userId: user.uid,
+              noteId: targetNote.id,
+              noteTitle: targetNote.title,
+              questions: res.questions,
+            });
+            appliedSummary.push(`Created practice set from "${targetNote.title}"`);
+            succeededActionIds.add(act.id);
+          } else {
+            const partSummary = await applyConfirmedPlanActions({
+              user,
+              tasks,
+              actions: [act],
+            });
+            appliedSummary.push(...partSummary);
+            succeededActionIds.add(act.id);
           }
         }
       }
@@ -440,6 +499,15 @@ export function AssistantPanel({
         showToast('Plan cancelled. Nothing was saved.', 'info');
       }
     } catch (err) {
+      // Disable already-succeeded actions so retrying Confirm won't duplicate saved items
+      if (succeededActionIds.size > 0) {
+        setDraftActions((prev) => ({
+          ...prev,
+          [messageId]: actionsToSubmit.map((a) =>
+            succeededActionIds.has(a.id) ? { ...a, enabled: false } : a,
+          ),
+        }));
+      }
       showToast(err instanceof Error ? err.message : 'Could not apply plan.', 'error');
     } finally {
       setConfirmingId(null);
@@ -840,6 +908,16 @@ export function AssistantPanel({
                           {copiedId === msg.id ? 'Copied' : 'Copy'}
                         </button>
                       )}
+                      {!isUser && failedPrompt?.messageId === msg.id && !sending && (
+                        <button
+                          type="button"
+                          onClick={() => void sendMessage(failedPrompt.prompt)}
+                          className="inline-flex items-center gap-1 text-[#3F7D7A] dark:text-[#529995] font-medium hover:underline"
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                          Retry
+                        </button>
+                      )}
                     </div>
                   </div>
 
@@ -858,11 +936,18 @@ export function AssistantPanel({
               <div className="w-7 h-7 rounded-lg bg-[#3F7D7A]/12 flex items-center justify-center shrink-0 mt-0.5">
                 <Bot className="w-4 h-4 text-[#3F7D7A]" />
               </div>
-              <div className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-[#F7F8FA] dark:bg-[#111827] border border-[#E5E7EB] dark:border-[#374151]">
+              <div className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-[#F7F8FA] dark:bg-[#111827] border border-[#E5E7EB] dark:border-[#374151]">
                 <span className="w-1.5 h-1.5 rounded-full bg-[#3F7D7A] animate-bounce [animation-delay:-0.2s]" />
                 <span className="w-1.5 h-1.5 rounded-full bg-[#3F7D7A] animate-bounce [animation-delay:-0.1s]" />
                 <span className="w-1.5 h-1.5 rounded-full bg-[#3F7D7A] animate-bounce" />
-                <span className="text-xs text-[#6B7280] ml-1.5">Planning your IST slots...</span>
+                <span className="text-xs text-[#6B7280] ml-1">Planning your IST slots...</span>
+                <button
+                  type="button"
+                  onClick={() => requestAbortRef.current?.abort()}
+                  className="ml-2 text-[11px] font-medium text-[#B5656A] hover:underline"
+                >
+                  Cancel
+                </button>
               </div>
             </div>
           )}

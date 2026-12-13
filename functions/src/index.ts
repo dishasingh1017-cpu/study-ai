@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { initializeApp } from 'firebase-admin/app';
 import { getFirestore } from 'firebase-admin/firestore';
 import { getMessaging } from 'firebase-admin/messaging';
@@ -6,10 +8,36 @@ import { onSchedule } from 'firebase-functions/v2/scheduler';
 import { onCall, HttpsError } from 'firebase-functions/v2/https';
 import { runNexusModelHealthCheck } from './ai/modelHealth.js';
 import { getCachedAiReport, setCachedAiReport, type AiModelsReport } from './ai/nexusClient.js';
+import { toISTIso } from './utils/time.js';
 import { inspectYouTubeTarget, type CachedVideoRecord } from './youtube/metadataService.js';
 
+function resolveDatabaseId(): string | undefined {
+  const envDbId = process.env.FIRESTORE_DATABASE_ID?.trim();
+  if (envDbId && envDbId !== '(default)') return envDbId;
+
+  for (const candidate of [
+    path.resolve(process.cwd(), 'firebase-applet-config.json'),
+    path.resolve(process.cwd(), '..', 'firebase-applet-config.json'),
+  ]) {
+    if (fs.existsSync(candidate)) {
+      try {
+        const cfg = JSON.parse(fs.readFileSync(candidate, 'utf-8')) as {
+          firestoreDatabaseId?: string;
+        };
+        if (cfg.firestoreDatabaseId && cfg.firestoreDatabaseId !== '(default)') {
+          return cfg.firestoreDatabaseId;
+        }
+      } catch {
+        // Ignore malformed config and fall back to default database
+      }
+    }
+  }
+  return undefined;
+}
+
 const adminApp = initializeApp();
-const db = getFirestore(adminApp);
+const databaseId = resolveDatabaseId();
+const db = databaseId ? getFirestore(adminApp, databaseId) : getFirestore(adminApp);
 
 const DEFAULT_OFFSETS: Record<string, number[]> = {
   assignment: [2880, 1440, 180],
@@ -18,12 +46,6 @@ const DEFAULT_OFFSETS: Record<string, number[]> = {
   lecture: [1440, 60],
   custom: [60],
 };
-
-function toISTIso(date: Date): string {
-  const ist = new Date(date.getTime() + 330 * 60 * 1000);
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return `${ist.getUTCFullYear()}-${pad(ist.getUTCMonth() + 1)}-${pad(ist.getUTCDate())}T${pad(ist.getUTCHours())}:${pad(ist.getUTCMinutes())}:${pad(ist.getUTCSeconds())}+05:30`;
-}
 
 async function persistReportToFirestore(report: AiModelsReport): Promise<void> {
   await db.doc('config/aiModels').set(report, { merge: true });
@@ -71,6 +93,19 @@ export const onTaskCreateReminders = onDocumentCreated('tasks/{taskId}', async (
   await snap.ref.update({ reminders });
 });
 
+type CachedUserPrefs = { fcmToken?: string; language?: string } | undefined;
+
+async function getUserPrefsCached(
+  cache: Map<string, CachedUserPrefs>,
+  userId: string,
+): Promise<CachedUserPrefs> {
+  if (cache.has(userId)) return cache.get(userId);
+  const userSnap = await db.doc(`users/${userId}`).get();
+  const data = userSnap.data() as CachedUserPrefs;
+  cache.set(userId, data);
+  return data;
+}
+
 /**
  * Runs every 5 minutes (Asia/Kolkata): dispatches due reminders via FCM + in-app notification
  * and flags missed deadlines with an interactive "Reschedule karun?" prompt.
@@ -80,6 +115,7 @@ export const scheduledReminderJob = onSchedule(
   async () => {
     const nowMs = Date.now();
     const pendingSnap = await db.collection('tasks').where('status', '==', 'pending').get();
+    const userCache = new Map<string, CachedUserPrefs>();
 
     for (const docSnap of pendingSnap.docs) {
       const task = docSnap.data() as {
@@ -90,12 +126,13 @@ export const scheduledReminderJob = onSchedule(
         reminders?: Array<{ id: string; time: string; sent: boolean; offsetMinutes: number }>;
       };
 
-      const userSnap = await db.doc(`users/${task.userId}`).get();
-      const userData = userSnap.data() as { fcmToken?: string; language?: string } | undefined;
+      const userData = await getUserPrefsCached(userCache, task.userId);
       const isHinglish = userData?.language === 'hinglish';
 
       const deadlineMs = new Date(task.deadline).getTime();
       const reminders = Array.isArray(task.reminders) ? task.reminders : [];
+      const fcmQueue: Array<{ title: string; body: string }> = [];
+      const batch = db.batch();
       let changed = false;
 
       for (const rem of reminders) {
@@ -109,7 +146,8 @@ export const scheduledReminderJob = onSchedule(
             ? `${rem.offsetMinutes} min baaki hain. Taiyaar raho!`
             : `Due in ${rem.offsetMinutes} minutes (IST).`;
 
-          await db.collection('notifications').add({
+          const notifRef = db.collection('notifications').doc();
+          batch.set(notifRef, {
             userId: task.userId,
             taskId: docSnap.id,
             kind: 'reminder',
@@ -119,21 +157,20 @@ export const scheduledReminderJob = onSchedule(
             createdAt: new Date(),
             updatedAt: new Date(),
           });
-
-          if (userData?.fcmToken) {
-            await getMessaging()
-              .send({ token: userData.fcmToken, notification: { title, body } })
-              .catch(() => undefined);
-          }
+          fcmQueue.push({ title, body });
         }
       }
 
-      if (Number.isFinite(deadlineMs) && deadlineMs < nowMs) {
+      const isMissed = Number.isFinite(deadlineMs) && deadlineMs < nowMs;
+      if (isMissed) {
         const title = isHinglish ? `Deadline nikal gaya: ${task.title}` : `Missed deadline: ${task.title}`;
-        const body = isHinglish ? 'Reschedule karun? Free slots me shift kar dete hain.' : 'Want me to reschedule it into upcoming free slots?';
+        const body = isHinglish
+          ? 'Reschedule karun? Free slots me shift kar dete hain.'
+          : 'Want me to reschedule it into upcoming free slots?';
 
-        await docSnap.ref.update({ status: 'missed', reminders, updatedAt: new Date() });
-        await db.collection('notifications').add({
+        batch.update(docSnap.ref, { status: 'missed', reminders, updatedAt: new Date() });
+        const notifRef = db.collection('notifications').doc();
+        batch.set(notifRef, {
           userId: task.userId,
           taskId: docSnap.id,
           kind: 'missed',
@@ -144,13 +181,22 @@ export const scheduledReminderJob = onSchedule(
           createdAt: new Date(),
           updatedAt: new Date(),
         });
-        if (userData?.fcmToken) {
-          await getMessaging()
-            .send({ token: userData.fcmToken, notification: { title, body } })
-            .catch(() => undefined);
-        }
+        fcmQueue.push({ title, body });
+        await batch.commit();
       } else if (changed) {
-        await docSnap.ref.update({ reminders, updatedAt: new Date() });
+        batch.update(docSnap.ref, { reminders, updatedAt: new Date() });
+        await batch.commit();
+      }
+
+      if (userData?.fcmToken && fcmQueue.length > 0) {
+        const token = userData.fcmToken;
+        await Promise.all(
+          fcmQueue.map((msg) =>
+            getMessaging()
+              .send({ token, notification: msg })
+              .catch(() => undefined),
+          ),
+        );
       }
     }
   },
@@ -164,10 +210,39 @@ export const nightlyMissedTasksJob = onSchedule(
   async () => {
     const nowMs = Date.now();
     const pendingSnap = await db.collection('tasks').where('status', '==', 'pending').get();
+    const userCache = new Map<string, CachedUserPrefs>();
+
     for (const docSnap of pendingSnap.docs) {
-      const task = docSnap.data() as { deadline: string };
-      if (new Date(task.deadline).getTime() < nowMs) {
-        await docSnap.ref.update({ status: 'missed', updatedAt: new Date() });
+      const task = docSnap.data() as { userId: string; title: string; deadline: string };
+      const deadlineMs = new Date(task.deadline).getTime();
+      if (Number.isFinite(deadlineMs) && deadlineMs < nowMs) {
+        const userData = await getUserPrefsCached(userCache, task.userId);
+        const isHinglish = userData?.language === 'hinglish';
+        const title = isHinglish ? `Deadline nikal gaya: ${task.title}` : `Missed deadline: ${task.title}`;
+        const body = isHinglish
+          ? 'Reschedule karun? Free slots me shift kar dete hain.'
+          : 'Want me to reschedule it into upcoming free slots?';
+
+        const batch = db.batch();
+        batch.update(docSnap.ref, { status: 'missed', updatedAt: new Date() });
+        batch.set(db.collection('notifications').doc(), {
+          userId: task.userId,
+          taskId: docSnap.id,
+          kind: 'missed',
+          title,
+          body,
+          actionLabel: isHinglish ? 'Reschedule karun?' : 'Reschedule with AI',
+          read: false,
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        });
+        await batch.commit();
+
+        if (userData?.fcmToken) {
+          await getMessaging()
+            .send({ token: userData.fcmToken, notification: { title, body } })
+            .catch(() => undefined);
+        }
       }
     }
   },

@@ -1,11 +1,13 @@
-import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import {
   createUserWithEmailAndPassword,
+  getRedirectResult,
   onAuthStateChanged,
   sendEmailVerification,
   sendPasswordResetEmail,
   signInWithEmailAndPassword,
   signInWithPopup,
+  signInWithRedirect,
   signOut,
   updateProfile as firebaseUpdateAuthProfile,
   type User as FirebaseUser,
@@ -24,6 +26,7 @@ interface AuthContextValue {
   user: UserProfile | null;
   firebaseUser: FirebaseUser | null;
   needsEmailVerification: boolean;
+  profileError: string | null;
   loading: boolean;
   loginWithGoogle: () => Promise<void>;
   loginWithEmail: (email: string, password: string) => Promise<void>;
@@ -31,6 +34,7 @@ interface AuthContextValue {
   resetPassword: (email: string) => Promise<void>;
   resendVerificationEmail: () => Promise<void>;
   refreshVerificationStatus: () => Promise<boolean>;
+  retryProfileLoad: () => Promise<void>;
   logout: () => Promise<void>;
   updateProfile: (patch: Partial<UserProfile>) => Promise<UserProfile>;
   toggleTheme: () => Promise<void>;
@@ -47,8 +51,18 @@ function mapFirebaseAuthError(err: unknown): Error {
       return new Error('This website address is not authorized in Firebase yet.');
     case 'auth/popup-closed-by-user':
       return new Error('Sign-in popup was closed before completing login. Please try again.');
+    case 'auth/cancelled-popup-request':
+      return new Error('Sign-in request was superseded. Please try again.');
     case 'auth/popup-blocked':
-      return new Error('Pop-up was blocked by your browser. Please allow pop-ups and try again.');
+      return new Error('Pop-up was blocked by your browser. Redirecting to Google Sign-In...');
+    case 'auth/account-exists-with-different-credential':
+      return new Error(
+        'An account already exists with this email using a different sign-in method. Please sign in with your original method.',
+      );
+    case 'auth/user-disabled':
+      return new Error('This account has been disabled. Please contact support.');
+    case 'auth/web-storage-unsupported':
+      return new Error('Browser storage/cookies are blocked. Please enable cookies and try again.');
     case 'auth/invalid-credential':
     case 'auth/wrong-password':
     case 'auth/user-not-found':
@@ -84,8 +98,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
   const [user, setUser] = useState<UserProfile | null>(null);
   const [needsEmailVerification, setNeedsEmailVerification] = useState(false);
+  const [profileError, setProfileError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const { i18n } = useTranslation();
+  const inFlightProfileLoads = useRef<Map<string, Promise<UserProfile | null>>>(new Map());
 
   const syncUserPreferences = useCallback(
     (profile: UserProfile | null) => {
@@ -100,48 +116,76 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   );
 
   const loadOrInitializeProfile = useCallback(
-    async (fbUser: FirebaseUser) => {
+    async (fbUser: FirebaseUser): Promise<UserProfile | null> => {
       if (!fbUser.emailVerified) {
         setNeedsEmailVerification(true);
         setUser(null);
-        return;
+        setProfileError(null);
+        return null;
       }
 
-      setNeedsEmailVerification(false);
-      let profile = await getUserProfileDoc(fbUser.uid);
-      if (!profile) {
-        profile = await createUserProfileDoc({
-          uid: fbUser.uid,
-          name: fbUser.displayName || fbUser.email?.split('@')[0] || 'Student',
-          email: fbUser.email || `${fbUser.uid}@studypilot.local`,
-        });
-      } else {
-        // Update IST streak on daily return
-        const todayIST = getTodayIST();
-        if (profile.lastActiveDateIST !== todayIST) {
-          const yestIst = new Date(Date.now() - 86_400_000 + 330 * 60_000)
-            .toISOString()
-            .slice(0, 10);
-          const nextStreak =
-            profile.lastActiveDateIST === yestIst ? (profile.streakDays || 0) + 1 : 1;
-          profile = await updateUserProfileDoc(fbUser.uid, {
-            streakDays: nextStreak,
-            lastActiveDateIST: todayIST,
-          });
-        }
+      const existingInFlight = inFlightProfileLoads.current.get(fbUser.uid);
+      if (existingInFlight) {
+        return existingInFlight;
       }
-      setUser(profile);
-      syncUserPreferences(profile);
+
+      const task = (async () => {
+        setNeedsEmailVerification(false);
+        setProfileError(null);
+        let profile = await getUserProfileDoc(fbUser.uid);
+        if (!profile) {
+          profile = await createUserProfileDoc({
+            uid: fbUser.uid,
+            name: fbUser.displayName || fbUser.email?.split('@')[0] || 'Student',
+            email: fbUser.email || `${fbUser.uid}@studypilot.local`,
+          });
+        } else {
+          // Update IST streak on daily return
+          const todayIST = getTodayIST();
+          if (profile.lastActiveDateIST !== todayIST) {
+            const yestIst = new Date(Date.now() - 86_400_000 + 330 * 60_000)
+              .toISOString()
+              .slice(0, 10);
+            const nextStreak =
+              profile.lastActiveDateIST === yestIst ? (profile.streakDays || 0) + 1 : 1;
+            profile = await updateUserProfileDoc(fbUser.uid, {
+              streakDays: nextStreak,
+              lastActiveDateIST: todayIST,
+            });
+          }
+        }
+        setUser(profile);
+        syncUserPreferences(profile);
+        return profile;
+      })()
+        .catch((err) => {
+          const msg =
+            err instanceof Error ? err.message : 'Unable to sync your StudyPilot profile.';
+          setProfileError(msg);
+          throw err;
+        })
+        .finally(() => {
+          inFlightProfileLoads.current.delete(fbUser.uid);
+        });
+
+      inFlightProfileLoads.current.set(fbUser.uid, task);
+      return task;
     },
     [syncUserPreferences],
   );
 
   useEffect(() => {
+    void getRedirectResult(auth).catch((err) => {
+      const mapped = mapFirebaseAuthError(err);
+      setProfileError(mapped.message);
+    });
+
     const unsub = onAuthStateChanged(auth, async (fbUser) => {
       setFirebaseUser(fbUser);
       if (!fbUser) {
         setUser(null);
         setNeedsEmailVerification(false);
+        setProfileError(null);
         setLoading(false);
         return;
       }
@@ -157,24 +201,47 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, [loadOrInitializeProfile]);
 
   const loginWithGoogle = async () => {
+    let credUser: FirebaseUser;
     try {
       const cred = await signInWithPopup(auth, googleProvider);
-      await loadOrInitializeProfile(cred.user);
+      credUser = cred.user;
     } catch (err) {
+      const code =
+        typeof err === 'object' && err !== null && 'code' in err
+          ? String((err as { code?: string }).code)
+          : '';
+      if (code === 'auth/popup-blocked') {
+        await signInWithRedirect(auth, googleProvider);
+        return;
+      }
       throw mapFirebaseAuthError(err);
+    }
+
+    try {
+      await loadOrInitializeProfile(credUser);
+    } catch {
+      throw new Error('Signed in with Google, but failed to load your StudyPilot profile. Please retry.');
     }
   };
 
   const loginWithEmail = async (email: string, password: string) => {
+    let credUser: FirebaseUser;
     try {
       const cred = await signInWithEmailAndPassword(auth, email.trim(), password);
-      await loadOrInitializeProfile(cred.user);
+      credUser = cred.user;
     } catch (err) {
       throw mapFirebaseAuthError(err);
+    }
+
+    try {
+      await loadOrInitializeProfile(credUser);
+    } catch {
+      throw new Error('Signed in, but failed to load your StudyPilot profile. Please retry.');
     }
   };
 
   const signupWithEmail = async (name: string, email: string, password: string) => {
+    let credUser: FirebaseUser;
     try {
       const cred = await createUserWithEmailAndPassword(auth, email.trim(), password);
       if (name.trim()) {
@@ -183,10 +250,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (!cred.user.emailVerified) {
         await sendEmailVerification(cred.user).catch(() => undefined);
       }
-      await loadOrInitializeProfile(cred.user);
+      credUser = cred.user;
     } catch (err) {
       throw mapFirebaseAuthError(err);
     }
+
+    await loadOrInitializeProfile(credUser).catch(() => undefined);
   };
 
   const resetPassword = async (email: string) => {
@@ -223,11 +292,17 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     return false;
   };
 
+  const retryProfileLoad = async () => {
+    if (!auth.currentUser) return;
+    await loadOrInitializeProfile(auth.currentUser);
+  };
+
   const logout = async () => {
     await signOut(auth);
     setUser(null);
     setFirebaseUser(null);
     setNeedsEmailVerification(false);
+    setProfileError(null);
     applyThemeToDom('light');
   };
 
@@ -253,6 +328,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         user,
         firebaseUser,
         needsEmailVerification,
+        profileError,
         loading,
         loginWithGoogle,
         loginWithEmail,
@@ -260,6 +336,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         resetPassword,
         resendVerificationEmail,
         refreshVerificationStatus,
+        retryProfileLoad,
         logout,
         updateProfile,
         toggleTheme,

@@ -1,5 +1,13 @@
 import { z } from 'zod';
 import { callAI, type NexusToolDefinition } from '../ai/nexusClient.js';
+import {
+  addDaysYmdIST,
+  fromDateAndTimeIST,
+  getDateKeyIST,
+  toISTIso,
+} from '../utils/time.js';
+
+export { addDaysYmdIST, fromDateAndTimeIST, getDateKeyIST, toISTIso };
 
 export type TaskType = 'assignment' | 'quiz' | 'course' | 'lecture' | 'custom';
 export type MoodMode = 'normal' | 'light_only' | 'revision_only' | 'pull_forward';
@@ -60,33 +68,7 @@ export interface AssistantPlanResponse {
   };
 }
 
-// -------------------- IST Time Helpers (+05:30) --------------------
-const IST_OFFSET_MS = 330 * 60 * 1000;
-
-export function toISTIso(date: Date | string | number): string {
-  const d = date instanceof Date ? date : new Date(date);
-  if (Number.isNaN(d.getTime())) return toISTIso(new Date());
-  const ist = new Date(d.getTime() + IST_OFFSET_MS);
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return `${ist.getUTCFullYear()}-${pad(ist.getUTCMonth() + 1)}-${pad(ist.getUTCDate())}T${pad(ist.getUTCHours())}:${pad(ist.getUTCMinutes())}:${pad(ist.getUTCSeconds())}+05:30`;
-}
-
-export function getDateKeyIST(date: Date | string | number = new Date()): string {
-  return toISTIso(date).slice(0, 10);
-}
-
-export function fromDateAndTimeIST(ymd: string, hm: string): string {
-  const clean = hm.length === 5 ? `${hm}:00` : hm;
-  return `${ymd}T${clean}+05:30`;
-}
-
-export function addDaysYmdIST(ymd: string, days: number): string {
-  const d = new Date(`${ymd}T00:00:00+05:30`);
-  d.setUTCDate(d.getUTCDate() + days);
-  return getDateKeyIST(d);
-}
-
-// -------------------- Zod Intent Schema --------------------
+// -------------------- Deterministic Free-Slot Engine --------------------
 export const IntentExtractionSchema = z.object({
   replyText: z.string().min(1),
   mood: z.enum(['normal', 'light_only', 'revision_only', 'pull_forward']).default('normal'),
@@ -271,10 +253,11 @@ export function buildDeterministicSchedule(params: {
   headline: string;
   reasoning: string;
 } {
-  const { intent, existingTasks, existingBlocks, dailyHours } = params;
+  const { intent, existingTasks, existingBlocks } = params;
+  const safeDailyHours = Number.isFinite(params.dailyHours) ? params.dailyHours : 3;
   const nowMs = Date.now();
   const todayYmd = getDateKeyIST(nowMs);
-  const dailyBudgetMins = Math.max(30, Math.min(720, Math.round(dailyHours * 60)));
+  const dailyBudgetMins = Math.max(30, Math.min(720, Math.round(safeDailyHours * 60)));
 
   const combinedBlocks: Array<{ startMs: number; endMs: number; kind: 'busy' | 'free' }> = [
     ...existingBlocks.map((b) => ({
@@ -439,6 +422,7 @@ export function buildDeterministicSchedule(params: {
   const sortedNew = [...intent.newTasks].sort(
     (a, b) => (PRIORITY_WEIGHT[b.type] ?? 1) - (PRIORITY_WEIGHT[a.type] ?? 1),
   );
+  let unscheduledCount = 0;
   for (const nt of sortedNew) {
     const deadlineIso = nt.deadline
       ? toISTIso(nt.deadline)
@@ -449,6 +433,7 @@ export function buildDeterministicSchedule(params: {
       minutes: nt.estimatedMinutes,
       deadlineIso,
     });
+    if (slots.length === 0) unscheduledCount += 1;
     actions.push({
       id: makeId('act'),
       tool: 'create_task',
@@ -515,6 +500,8 @@ export function buildDeterministicSchedule(params: {
           status: 'pending',
           scheduledSlots: slots,
         });
+      } else {
+        unscheduledCount += 1;
       }
     }
 
@@ -559,11 +546,66 @@ export function buildDeterministicSchedule(params: {
           ? 'Pulled-forward study plan'
           : 'Balanced IST study plan';
 
+  const baseReasoning =
+    'Ranked tasks (quiz > assignment > lecture > course) into free Asia/Kolkata slots with >=15 min blocks and 15 min breaks.';
+  const reasoning =
+    unscheduledCount > 0
+      ? `${baseReasoning} Note: ${unscheduledCount} task(s) could not fit in the next 7 days' free budget.`
+      : baseReasoning;
+
   return {
     actions,
     headline: moodLabel,
-    reasoning:
-      'Ranked tasks (quiz > assignment > lecture > course) into free Asia/Kolkata slots with >=15 min blocks and 15 min breaks.',
+    reasoning,
+  };
+}
+
+function tryOfflineFallbackIntent(
+  message: string,
+  language: 'english' | 'hinglish' | 'both',
+): ExtractedIntent | null {
+  const lower = message.toLowerCase();
+  const useHinglish =
+    language === 'hinglish' ||
+    (language === 'both' && /\b(aaj|kal|parso|sar dard|thak|karun|nahi|hun|baje|shaam)\b/i.test(lower));
+
+  let mood: ExtractedIntent['mood'] | null = null;
+  let rescheduleScope: ExtractedIntent['rescheduleScope'] = 'all_pending';
+  let replyText = '';
+
+  if (/sar dard|headache|tired|thak|sick|unwell/i.test(lower)) {
+    mood = 'light_only';
+    replyText = useHinglish
+      ? 'Koi baat nahi, aaram karo. Aaj sirf light tasks rakhe hain aur heavy tasks kal shift kar diye hain.'
+      : 'No worries, take it easy. I kept today light and shifted heavy tasks to tomorrow.';
+  } else if (/exam|revision|revise/i.test(lower)) {
+    mood = 'revision_only';
+    replyText = useHinglish
+      ? 'Exam mode on! Quizzes aur revision tasks ko priority de kar slots set kar diye hain.'
+      : 'Exam revision mode on! Prioritized quizzes and revision tasks into your free slots.';
+  } else if (/bahut free|extra free|pull forward|aaj free/i.test(lower)) {
+    mood = 'pull_forward';
+    replyText = useHinglish
+      ? 'Badhiya! Aaj ke free slots me upcoming tasks pull forward kar diye hain.'
+      : 'Great! Pulled upcoming tasks forward into your free slots today.';
+  } else if (/missed|nahi hua|reschedule/i.test(lower)) {
+    mood = 'normal';
+    rescheduleScope = /missed|nahi hua/i.test(lower) ? 'missed' : 'all_pending';
+    replyText = useHinglish
+      ? 'Chalo missed aur pending tasks ko upcoming free IST slots me reschedule kar dete hain.'
+      : 'Let us reschedule your tasks into upcoming free IST slots.';
+  }
+
+  if (!mood) return null;
+
+  return {
+    replyText,
+    mood,
+    shouldReschedule: true,
+    rescheduleScope,
+    newTasks: [],
+    updateTasks: [],
+    availabilityBlocks: [],
   };
 }
 
@@ -595,6 +637,13 @@ export async function runAssistantPlannerTurn(params: {
         ? 'Reply in clear, warm English.'
         : 'Match the user language (English or Roman-script Hinglish). Never use Devanagari script unless user wrote in Devanagari.';
 
+  const prioritizedTasks = [...params.tasks].sort((a, b) => {
+    const aActive = a.status === 'done' ? 1 : 0;
+    const bActive = b.status === 'done' ? 1 : 0;
+    if (aActive !== bActive) return aActive - bActive;
+    return new Date(a.deadline).getTime() - new Date(b.deadline).getTime();
+  });
+
   const systemPrompt = [
     'You are StudyPilot, a calm Indian student planner AI operating strictly in Asia/Kolkata (+05:30).',
     langRule,
@@ -608,7 +657,7 @@ export async function runAssistantPlannerTurn(params: {
     '- "aaj bahut free hun": set mood="pull_forward", shouldReschedule=true.',
     'Do NOT invent timestamps arbitrarily for slots; return clean intent and let StudyPilot deterministic scheduler assign free slots.',
     `Existing tasks summary: ${JSON.stringify(
-      params.tasks.slice(0, 20).map((t) => ({
+      prioritizedTasks.slice(0, 20).map((t) => ({
         id: t.id,
         type: t.type,
         title: t.title,
@@ -629,33 +678,44 @@ export async function runAssistantPlannerTurn(params: {
   ];
 
   const jsonSchema =
-    '{"replyText":string,"mood":"normal"|"light_only"|"revision_only"|"pull_forward","shouldReschedule":boolean,"rescheduleScope":"today"|"missed"|"all_pending","newTasks":[{"type":"assignment"|"quiz"|"course"|"lecture"|"custom","title":string,"courseName"?:string,"deadline"?:ISO+05:30,"estimatedMinutes":number,"youtubeUrl"?:string}],"updateTasks":[],"availabilityBlocks":[{"kind":"busy"|"free","start":ISO+05:30,"end":ISO+05:30,"reason"?:string}],"generateNotesRequest":null|{"title":string,"videoUrl"?:string,"language"?:"english"|"hinglish"},"generatePracticeRequest":null|{"noteId"?:string,"topicHint"?:string}}';
-
-  const result = await callAI<ExtractedIntent>({
-    role: 'chat_intent',
-    system: systemPrompt,
-    messages,
-    tools: INTENT_TOOLS,
-    jsonSchema,
-    zodSchema: IntentExtractionSchema,
-    temperature: 0.25,
-  });
+    '{"replyText":string,"mood":"normal"|"light_only"|"revision_only"|"pull_forward","shouldReschedule":boolean,"rescheduleScope":"today"|"missed"|"all_pending","newTasks":[{"type":"assignment"|"quiz"|"course"|"lecture"|"custom","title":string,"courseName"?:string,"deadline"?:ISO+05:30,"estimatedMinutes":number,"youtubeUrl"?:string}],"updateTasks":[{"taskId"?:string,"titleMatch"?:string,"status"?:"pending"|"done"|"missed","deadline"?:ISO+05:30,"remainingMinutes"?:number}],"availabilityBlocks":[{"kind":"busy"|"free","start":ISO+05:30,"end":ISO+05:30,"reason"?:string}],"generateNotesRequest":null|{"title":string,"videoUrl"?:string,"language"?:"english"|"hinglish"},"generatePracticeRequest":null|{"noteId"?:string,"topicHint"?:string}}';
 
   let intent: ExtractedIntent;
-  if (result.toolCalls.length > 0 && result.toolCalls[0].name === 'submit_study_intent') {
-    intent = IntentExtractionSchema.parse(result.toolCalls[0].args);
-  } else if (result.parsedJson) {
-    intent = result.parsedJson;
-  } else {
-    intent = {
-      replyText: result.text || 'Got it! Let me know what you want to schedule next.',
-      mood: 'normal',
-      shouldReschedule: false,
-      rescheduleScope: 'all_pending',
-      newTasks: [],
-      updateTasks: [],
-      availabilityBlocks: [],
-    };
+  let modelUsed = 'deterministic-offline-fallback';
+
+  try {
+    const result = await callAI<ExtractedIntent>({
+      role: 'chat_intent',
+      system: systemPrompt,
+      messages,
+      tools: INTENT_TOOLS,
+      jsonSchema,
+      zodSchema: IntentExtractionSchema,
+      temperature: 0.25,
+    });
+    modelUsed = result.modelUsed;
+
+    if (result.parsedJson) {
+      intent = result.parsedJson;
+    } else if (result.toolCalls.length > 0 && result.toolCalls[0].name === 'submit_study_intent') {
+      intent = IntentExtractionSchema.parse(result.toolCalls[0].args);
+    } else {
+      intent = {
+        replyText: result.text || 'Got it! Let me know what you want to schedule next.',
+        mood: 'normal',
+        shouldReschedule: false,
+        rescheduleScope: 'all_pending',
+        newTasks: [],
+        updateTasks: [],
+        availabilityBlocks: [],
+      };
+    }
+  } catch (err) {
+    const offlineIntent = tryOfflineFallbackIntent(params.message, params.language);
+    if (!offlineIntent) {
+      throw err;
+    }
+    intent = offlineIntent;
   }
 
   const hasPlanIntent =
@@ -669,7 +729,7 @@ export async function runAssistantPlannerTurn(params: {
   if (!hasPlanIntent) {
     return {
       replyText: intent.replyText,
-      modelUsed: result.modelUsed,
+      modelUsed,
     };
   }
 
@@ -683,7 +743,7 @@ export async function runAssistantPlannerTurn(params: {
 
   return {
     replyText: intent.replyText,
-    modelUsed: result.modelUsed,
+    modelUsed,
     proposedPlan:
       scheduled.actions.length > 0
         ? {

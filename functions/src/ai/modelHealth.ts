@@ -342,10 +342,19 @@ export async function runNexusModelHealthCheck(options?: {
   }
 
   const discovery = await discoverNexusModels(12_000);
-  const evaluated: EvaluatedModel[] = [];
-  for (const modelId of discovery.models) {
-    evaluated.push(await evaluateModel(modelId));
-  }
+  const CONCURRENCY = 3;
+  const evaluated: EvaluatedModel[] = new Array(discovery.models.length);
+  let nextIdx = 0;
+
+  await Promise.all(
+    Array.from({ length: Math.min(CONCURRENCY, discovery.models.length) }, async () => {
+      while (nextIdx < discovery.models.length) {
+        const idx = nextIdx;
+        nextIdx += 1;
+        evaluated[idx] = await evaluateModel(discovery.models[idx]);
+      }
+    }),
+  );
 
   const modelsRecord: Record<string, ModelScoreEntry> = {};
   for (const item of evaluated) {

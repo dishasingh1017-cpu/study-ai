@@ -13,12 +13,14 @@ export function AuthPage() {
     user,
     firebaseUser,
     needsEmailVerification,
+    profileError,
     loginWithGoogle,
     loginWithEmail,
     signupWithEmail,
     resetPassword,
     resendVerificationEmail,
     refreshVerificationStatus,
+    retryProfileLoad,
     updateProfile,
     logout,
   } = useAuth();
@@ -29,6 +31,58 @@ export function AuthPage() {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [submitting, setSubmitting] = useState(false);
+
+  // Profile sync recovery gate if Firebase Auth succeeded but Firestore profile load failed
+  if (firebaseUser && !needsEmailVerification && !user && profileError) {
+    return (
+      <div className="min-h-screen bg-[#F7F8FA] dark:bg-[#111827] flex items-center justify-center p-4">
+        <div className="w-full max-w-md rounded-xl border border-[#E5E7EB] dark:border-[#374151] bg-white dark:bg-[#1F2937] p-6 space-y-4 shadow-xs text-center">
+          <div className="w-11 h-11 rounded-xl bg-[#B5656A]/12 mx-auto flex items-center justify-center">
+            <Sparkles className="w-5 h-5 text-[#B5656A]" />
+          </div>
+          <h1 className="text-lg font-semibold text-[#1F2937] dark:text-[#F3F4F6]">
+            Could not load your profile
+          </h1>
+          <p className="text-xs text-[#6B7280] dark:text-[#9CA3AF] leading-relaxed">
+            You&apos;re signed in as{' '}
+            <span className="font-medium text-[#1F2937] dark:text-[#F3F4F6]">
+              {firebaseUser.email}
+            </span>
+            , but we couldn&apos;t sync your StudyPilot profile right now.
+          </p>
+          <div className="flex items-center gap-2 pt-2">
+            <button
+              type="button"
+              disabled={submitting}
+              onClick={async () => {
+                setSubmitting(true);
+                try {
+                  await retryProfileLoad();
+                } catch (err) {
+                  showToast(
+                    err instanceof Error ? err.message : 'Still unable to load profile.',
+                    'error',
+                  );
+                } finally {
+                  setSubmitting(false);
+                }
+              }}
+              className="flex-1 py-2.5 px-4 rounded-xl bg-[#3F7D7A] hover:bg-[#346865] text-white text-xs font-medium disabled:opacity-60"
+            >
+              {submitting ? 'Retrying...' : 'Retry Sync'}
+            </button>
+            <button
+              type="button"
+              onClick={() => void logout()}
+              className="py-2.5 px-4 rounded-xl border border-[#E5E7EB] dark:border-[#374151] text-xs font-medium text-[#6B7280] hover:text-[#B5656A]"
+            >
+              Sign out
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   // 3-step first-time onboarding state
   const [step, setStep] = useState<1 | 2 | 3>(1);
@@ -165,6 +219,58 @@ export function AuthPage() {
                 Sign out
               </button>
             </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // Profile sync recovery gate if Firebase Auth succeeded but Firestore profile load failed
+  if (firebaseUser && !needsEmailVerification && !user && profileError) {
+    return (
+      <div className="min-h-screen bg-[#F7F8FA] dark:bg-[#111827] flex items-center justify-center p-4">
+        <div className="w-full max-w-md rounded-xl border border-[#E5E7EB] dark:border-[#374151] bg-white dark:bg-[#1F2937] p-6 space-y-4 shadow-xs text-center">
+          <div className="w-11 h-11 rounded-xl bg-[#B5656A]/12 mx-auto flex items-center justify-center">
+            <Sparkles className="w-5 h-5 text-[#B5656A]" />
+          </div>
+          <h1 className="text-lg font-semibold text-[#1F2937] dark:text-[#F3F4F6]">
+            Could not load your profile
+          </h1>
+          <p className="text-xs text-[#6B7280] dark:text-[#9CA3AF] leading-relaxed">
+            You&apos;re signed in as{' '}
+            <span className="font-medium text-[#1F2937] dark:text-[#F3F4F6]">
+              {firebaseUser.email}
+            </span>
+            , but we couldn&apos;t sync your StudyPilot profile right now.
+          </p>
+          <div className="flex items-center gap-2 pt-2">
+            <button
+              type="button"
+              disabled={submitting}
+              onClick={async () => {
+                setSubmitting(true);
+                try {
+                  await retryProfileLoad();
+                } catch (err) {
+                  showToast(
+                    err instanceof Error ? err.message : 'Still unable to load profile.',
+                    'error',
+                  );
+                } finally {
+                  setSubmitting(false);
+                }
+              }}
+              className="flex-1 py-2.5 px-4 rounded-xl bg-[#3F7D7A] hover:bg-[#346865] text-white text-xs font-medium disabled:opacity-60"
+            >
+              {submitting ? 'Retrying...' : 'Retry Sync'}
+            </button>
+            <button
+              type="button"
+              onClick={() => void logout()}
+              className="py-2.5 px-4 rounded-xl border border-[#E5E7EB] dark:border-[#374151] text-xs font-medium text-[#6B7280] hover:text-[#B5656A]"
+            >
+              Sign out
+            </button>
           </div>
         </div>
       </div>

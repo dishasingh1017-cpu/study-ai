@@ -12,6 +12,7 @@ import {
   Timestamp,
   updateDoc,
   where,
+  writeBatch,
   type Unsubscribe,
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from './firebase';
@@ -82,6 +83,23 @@ function stripUndefined<T>(obj: T): T {
     }
   }
   return obj;
+}
+
+function clampNumber(value: unknown, min: number, max: number, fallback: number): number {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, n));
+}
+
+function reportSnapshotError(
+  err: unknown,
+  path: string,
+  onError?: (err: Error) => void,
+): void {
+  console.error(`[Firestore] Subscription error on ${path}:`, err);
+  if (onError) {
+    onError(err instanceof Error ? err : new Error(String(err)));
+  }
 }
 
 export function buildTaskReminders(
@@ -185,14 +203,20 @@ export async function updateUserProfileDoc(
     language: patch.language,
     voiceLang: patch.voiceLang,
     notesLang: patch.notesLang,
-    dailyHours: typeof patch.dailyHours === 'number' ? patch.dailyHours : undefined,
+    dailyHours:
+      typeof patch.dailyHours === 'number' && Number.isFinite(patch.dailyHours)
+        ? clampNumber(patch.dailyHours, 0.5, 16, 3)
+        : undefined,
     theme: patch.theme,
     onboarded: typeof patch.onboarded === 'boolean' ? patch.onboarded : undefined,
     notificationsEnabled:
       typeof patch.notificationsEnabled === 'boolean' ? patch.notificationsEnabled : undefined,
-    fcmToken: patch.fcmToken,
+    fcmToken: typeof patch.fcmToken === 'string' ? patch.fcmToken.slice(0, 512) : patch.fcmToken,
     reminderOffsets: patch.reminderOffsets,
-    streakDays: typeof patch.streakDays === 'number' ? patch.streakDays : undefined,
+    streakDays:
+      typeof patch.streakDays === 'number' && Number.isFinite(patch.streakDays)
+        ? Math.round(clampNumber(patch.streakDays, 0, 10000, 1))
+        : undefined,
     lastActiveDateIST: patch.lastActiveDateIST,
     updatedAt: serverTimestamp(),
   });
@@ -246,8 +270,7 @@ export function subscribeTasks(
       onData(list);
     },
     (err) => {
-      if (onError) onError(err);
-      handleFirestoreError(err, OperationType.LIST, 'tasks');
+      reportSnapshotError(err, 'tasks', onError);
     },
   );
 }
@@ -275,13 +298,19 @@ export async function createTaskDoc(params: {
     courseName: params.courseName?.trim().slice(0, 120) || undefined,
     description: params.description?.trim().slice(0, 2000) || undefined,
     deadline: deadlineIso,
-    scheduledSlots: params.scheduledSlots ?? [],
+    scheduledSlots: (params.scheduledSlots ?? []).slice(0, 120),
     status: 'pending' as TaskStatus,
-    youtubeUrl: params.youtubeUrl?.trim() || undefined,
-    videoTitle: params.videoTitle?.trim() || undefined,
-    totalUnits: typeof params.totalUnits === 'number' ? params.totalUnits : undefined,
-    completedUnits: typeof params.completedUnits === 'number' ? params.completedUnits : undefined,
-    remainingMinutes: Math.max(15, Number(params.remainingMinutes ?? 45)),
+    youtubeUrl: params.youtubeUrl?.trim().slice(0, 512) || undefined,
+    videoTitle: params.videoTitle?.trim().slice(0, 200) || undefined,
+    totalUnits:
+      typeof params.totalUnits === 'number'
+        ? Math.round(clampNumber(params.totalUnits, 0, 500, 1))
+        : undefined,
+    completedUnits:
+      typeof params.completedUnits === 'number'
+        ? Math.round(clampNumber(params.completedUnits, 0, 500, 0))
+        : undefined,
+    remainingMinutes: Math.round(clampNumber(params.remainingMinutes, 15, 20000, 45)),
     reminders: buildTaskReminders(params.type, deadlineIso, params.reminderOffsets),
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
@@ -312,17 +341,25 @@ export async function updateTaskDoc(
     courseName: typeof patch.courseName === 'string' ? patch.courseName.trim().slice(0, 120) : undefined,
     description: typeof patch.description === 'string' ? patch.description.trim().slice(0, 2000) : undefined,
     deadline: cleanDeadline,
-    scheduledSlots: patch.scheduledSlots,
+    scheduledSlots: Array.isArray(patch.scheduledSlots)
+      ? patch.scheduledSlots.slice(0, 120)
+      : undefined,
     status: patch.status,
-    youtubeUrl: patch.youtubeUrl,
-    videoTitle: patch.videoTitle,
-    totalUnits: patch.totalUnits,
-    completedUnits: patch.completedUnits,
+    youtubeUrl: typeof patch.youtubeUrl === 'string' ? patch.youtubeUrl.trim().slice(0, 512) : undefined,
+    videoTitle: typeof patch.videoTitle === 'string' ? patch.videoTitle.trim().slice(0, 200) : undefined,
+    totalUnits:
+      typeof patch.totalUnits === 'number'
+        ? Math.round(clampNumber(patch.totalUnits, 0, 500, 0))
+        : undefined,
+    completedUnits:
+      typeof patch.completedUnits === 'number'
+        ? Math.round(clampNumber(patch.completedUnits, 0, 500, 0))
+        : undefined,
     remainingMinutes:
       patch.status === 'done'
         ? 0
         : typeof patch.remainingMinutes === 'number'
-          ? Math.max(0, patch.remainingMinutes)
+          ? Math.round(clampNumber(patch.remainingMinutes, 0, 20000, 0))
           : undefined,
     reminders: computedReminders,
     updatedAt: serverTimestamp(),
@@ -448,8 +485,7 @@ export function subscribeNotes(
       onData(list);
     },
     (err) => {
-      if (onError) onError(err);
-      handleFirestoreError(err, OperationType.LIST, 'notes');
+      reportSnapshotError(err, 'notes', onError);
     },
   );
 }
@@ -477,9 +513,9 @@ export async function createNoteDoc(params: {
 
   const payload = stripUndefined({
     userId: params.userId,
-    taskId: params.taskId || undefined,
-    title: params.title.trim().slice(0, 200),
-    videoUrl: params.videoUrl?.trim() || undefined,
+    taskId: params.taskId?.trim().slice(0, 128) || undefined,
+    title: params.title.trim().slice(0, 200) || 'Untitled Note',
+    videoUrl: params.videoUrl?.trim().slice(0, 512) || undefined,
     summary: params.summary.slice(0, 4000),
     keyPoints: params.keyPoints.slice(0, 40),
     formulasAndDefinitions: params.formulasAndDefinitions.slice(0, 40),
@@ -503,7 +539,15 @@ export async function updateNoteDoc(
   patch: Partial<Pick<Note, 'title' | 'summary' | 'content' | 'keyPoints' | 'formulasAndDefinitions' | 'flashcards' | 'language'>>,
 ): Promise<void> {
   const payload = stripUndefined({
-    ...patch,
+    title: typeof patch.title === 'string' ? patch.title.trim().slice(0, 200) || 'Untitled Note' : undefined,
+    summary: typeof patch.summary === 'string' ? patch.summary.slice(0, 4000) : undefined,
+    content: typeof patch.content === 'string' ? patch.content.slice(0, 40000) : undefined,
+    keyPoints: Array.isArray(patch.keyPoints) ? patch.keyPoints.slice(0, 40) : undefined,
+    formulasAndDefinitions: Array.isArray(patch.formulasAndDefinitions)
+      ? patch.formulasAndDefinitions.slice(0, 40)
+      : undefined,
+    flashcards: Array.isArray(patch.flashcards) ? patch.flashcards.slice(0, 30) : undefined,
+    language: patch.language,
     updatedAt: serverTimestamp(),
   });
   try {
@@ -552,8 +596,7 @@ export function subscribePracticeSets(
       onData(list);
     },
     (err) => {
-      if (onError) onError(err);
-      handleFirestoreError(err, OperationType.LIST, 'practiceSets');
+      reportSnapshotError(err, 'practiceSets', onError);
     },
   );
 }
@@ -660,8 +703,7 @@ export function subscribeAvailabilityBlocks(
       onData(list);
     },
     (err) => {
-      if (onError) onError(err);
-      handleFirestoreError(err, OperationType.LIST, 'availabilityBlocks');
+      reportSnapshotError(err, 'availabilityBlocks', onError);
     },
   );
 }
@@ -727,8 +769,7 @@ export function subscribeNotifications(
       onData(list);
     },
     (err) => {
-      if (onError) onError(err);
-      handleFirestoreError(err, OperationType.LIST, 'notifications');
+      reportSnapshotError(err, 'notifications', onError);
     },
   );
 }
@@ -762,14 +803,22 @@ export async function createNotificationDoc(params: {
 
 export async function markAllNotificationsReadDoc(notifications: AppNotification[]): Promise<void> {
   const unread = notifications.filter((n) => !n.read);
-  await Promise.all(
-    unread.map((n) =>
-      updateDoc(doc(db, 'notifications', n.id), {
-        read: true,
-        updatedAt: serverTimestamp(),
-      }).catch((err) => handleFirestoreError(err, OperationType.UPDATE, `notifications/${n.id}`)),
-    ),
-  );
+  if (unread.length === 0) return;
+
+  try {
+    for (let i = 0; i < unread.length; i += 450) {
+      const batch = writeBatch(db);
+      for (const n of unread.slice(i, i + 450)) {
+        batch.update(doc(db, 'notifications', n.id), {
+          read: true,
+          updatedAt: serverTimestamp(),
+        });
+      }
+      await batch.commit();
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, 'notifications');
+  }
 }
 
 export async function checkDueRemindersAndMissedTasksClient(
@@ -784,47 +833,72 @@ export async function checkDueRemindersAndMissedTasksClient(
     if (task.status !== 'pending') continue;
 
     let remChanged = false;
+    const dueReminders: ReminderItem[] = [];
     const updatedReminders = task.reminders.map((r) => {
       const remMs = new Date(r.time).getTime();
       if (!r.sent && Number.isFinite(remMs) && remMs <= nowMs) {
         remChanged = true;
+        dueReminders.push(r);
         return { ...r, sent: true };
       }
       return r;
     });
 
-    if (remChanged) {
-      created += 1;
-      await createNotificationDoc({
-        userId: user.uid,
-        taskId: task.id,
-        kind: 'reminder',
-        title: isHinglish ? `Yaad dilana: ${task.title}` : `Deadline reminder: ${task.title}`,
-        body: isHinglish
-          ? `${task.title} ka deadline paas aa raha hai (IST).`
-          : `Upcoming deadline for "${task.title}" (Asia/Kolkata).`,
-      });
-    }
-
     const deadlineMs = new Date(task.deadline).getTime();
-    if (Number.isFinite(deadlineMs) && deadlineMs < nowMs) {
-      created += 1;
-      await updateTaskDoc(task.id, {
-        status: 'missed',
-        reminders: updatedReminders,
-      });
-      await createNotificationDoc({
-        userId: user.uid,
-        taskId: task.id,
-        kind: 'missed',
-        title: isHinglish ? `Deadline nikal gaya: ${task.title}` : `Missed deadline: ${task.title}`,
-        body: isHinglish
-          ? 'Reschedule karun? Free slots me daal sakte hain.'
-          : 'Want me to reschedule this task into your upcoming free slots?',
-        actionLabel: isHinglish ? 'Reschedule karun?' : 'Reschedule with AI',
-      });
-    } else if (remChanged) {
-      await updateTaskDoc(task.id, { reminders: updatedReminders });
+    const isMissed = Number.isFinite(deadlineMs) && deadlineMs < nowMs;
+    if (!remChanged && !isMissed) continue;
+
+    try {
+      const batch = writeBatch(db);
+
+      for (const r of dueReminders) {
+        const safeNotifId = `rem_${task.id}_${r.id}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
+        batch.set(doc(db, 'notifications', safeNotifId), stripUndefined({
+          userId: user.uid,
+          taskId: task.id,
+          kind: 'reminder' as const,
+          title: (isHinglish ? `Yaad dilana: ${task.title}` : `Deadline reminder: ${task.title}`).slice(0, 160),
+          body: (isHinglish
+            ? `${task.title} ka deadline paas aa raha hai (IST).`
+            : `Upcoming deadline for "${task.title}" (Asia/Kolkata).`).slice(0, 500),
+          read: false,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        }));
+        created += 1;
+      }
+
+      if (isMissed) {
+        const safeMissedId = `missed_${task.id}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
+        batch.set(doc(db, 'notifications', safeMissedId), stripUndefined({
+          userId: user.uid,
+          taskId: task.id,
+          kind: 'missed' as const,
+          title: (isHinglish ? `Deadline nikal gaya: ${task.title}` : `Missed deadline: ${task.title}`).slice(0, 160),
+          body: (isHinglish
+            ? 'Reschedule karun? Free slots me daal sakte hain.'
+            : 'Want me to reschedule this task into your upcoming free slots?').slice(0, 500),
+          actionLabel: isHinglish ? 'Reschedule karun?' : 'Reschedule with AI',
+          read: false,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        }));
+        batch.update(doc(db, 'tasks', task.id), {
+          status: 'missed',
+          reminders: updatedReminders,
+          updatedAt: serverTimestamp(),
+        });
+        created += 1;
+      } else if (remChanged) {
+        batch.update(doc(db, 'tasks', task.id), {
+          reminders: updatedReminders,
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      await batch.commit();
+    } catch {
+      // Concurrent tab or Cloud Function may have already created the deterministic notification
     }
   }
   return created;
@@ -933,7 +1007,7 @@ export async function applyConfirmedPlanActions(params: {
         youtubeUrl: typeof args.youtubeUrl === 'string' ? args.youtubeUrl : undefined,
         totalUnits: tType === 'lecture' || tType === 'course' ? Math.max(1, slots.length) : undefined,
         completedUnits: tType === 'lecture' || tType === 'course' ? 0 : undefined,
-        remainingMinutes: Math.max(15, Number(args.remainingMinutes ?? 45)),
+        remainingMinutes: Math.round(clampNumber(args.remainingMinutes, 15, 20000, 45)),
         reminderOffsets: params.user.reminderOffsets,
       });
       summary.push(`Added "${title}"`);
@@ -966,7 +1040,7 @@ export async function applyConfirmedPlanActions(params: {
         if (!u.taskId) continue;
         const task = params.tasks.find((t) => t.id === u.taskId);
         if (!task) continue;
-        const slots: ScheduledSlot[] = (u.scheduledSlots ?? []).map((s) => ({
+        const slots: ScheduledSlot[] = (u.scheduledSlots ?? []).slice(0, 120).map((s) => ({
           id: `slt_${Math.random().toString(36).slice(2, 8)}`,
           start: toISTIso(s.start),
           end: toISTIso(s.end),

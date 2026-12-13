@@ -7,7 +7,7 @@ interface ChatMarkdownProps {
 
 function renderInline(text: string): React.ReactNode[] {
   const tokens: React.ReactNode[] = [];
-  const regex = /(\*\*[^*]+\*\*|`[^`]+`|\*[^*]+\*)/g;
+  const regex = /(\[[^\]]+\]\(https?:\/\/[^\s)]+\)|\*\*[^*]+\*\*|`[^`]+`|\*(?!\s)[^*]+(?<!\s)\*)/g;
   let lastIdx = 0;
   let match: RegExpExecArray | null;
   let key = 0;
@@ -17,7 +17,24 @@ function renderInline(text: string): React.ReactNode[] {
       tokens.push(text.slice(lastIdx, match.index));
     }
     const raw = match[0];
-    if (raw.startsWith('**') && raw.endsWith('**')) {
+    if (raw.startsWith('[') && raw.includes('](')) {
+      const linkMatch = raw.match(/^\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)$/);
+      if (linkMatch) {
+        tokens.push(
+          <a
+            key={key++}
+            href={linkMatch[2]}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="text-[#3F7D7A] dark:text-[#529995] underline underline-offset-2 hover:opacity-80"
+          >
+            {linkMatch[1]}
+          </a>,
+        );
+      } else {
+        tokens.push(raw);
+      }
+    } else if (raw.startsWith('**') && raw.endsWith('**')) {
       tokens.push(
         <strong key={key++} className="font-semibold text-[#1F2937] dark:text-[#F3F4F6]">
           {raw.slice(2, -2)}
@@ -82,7 +99,9 @@ function CodeBlock({ language, code }: { language: string; code: string }) {
 }
 
 export function ChatMarkdown({ content }: ChatMarkdownProps) {
-  const segments = content.split(/(```[\s\S]*?```)/g);
+  const fenceCount = (content.match(/```/g) ?? []).length;
+  const normalizedContent = fenceCount % 2 === 1 ? `${content}\n\`\`\`` : content;
+  const segments = normalizedContent.split(/(```[\s\S]*?```)/g);
 
   return (
     <div className="space-y-2 text-sm leading-relaxed">

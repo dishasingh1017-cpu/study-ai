@@ -1,28 +1,9 @@
-import type { ScheduledSlot } from '../../../src/types.js';
-
-const IST_OFFSET_MINUTES = 330; // Asia/Kolkata (+05:30)
-
-function toISTIso(date: Date | string | number): string {
-  const d = date instanceof Date ? date : new Date(date);
-  if (Number.isNaN(d.getTime())) return toISTIso(new Date());
-  const ist = new Date(d.getTime() + IST_OFFSET_MINUTES * 60_000);
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return `${ist.getUTCFullYear()}-${pad(ist.getUTCMonth() + 1)}-${pad(ist.getUTCDate())}T${pad(ist.getUTCHours())}:${pad(ist.getUTCMinutes())}:${pad(ist.getUTCSeconds())}+05:30`;
-}
-
-function getDateKeyIST(date: Date = new Date()): string {
-  return toISTIso(date).slice(0, 10);
-}
-
-function fromDateAndTimeIST(dateYMD: string, timeHM: string): string {
-  const cleanTime = timeHM.length === 5 ? `${timeHM}:00` : timeHM;
-  return `${dateYMD}T${cleanTime}+05:30`;
-}
-
-function addMinutesIST(isoOrDate: Date | string, minutes: number): string {
-  const d = isoOrDate instanceof Date ? isoOrDate : new Date(isoOrDate);
-  return toISTIso(new Date(d.getTime() + minutes * 60_000));
-}
+import type { ScheduledSlot } from '../types.js';
+import {
+  addMinutesIST,
+  fromDateAndTimeIST,
+  getDateKeyIST,
+} from '../utils/time.js';
 
 export interface YouTubeVideoInfo {
   videoId: string;
@@ -409,7 +390,7 @@ export async function fetchYouTubeMetadata(
   const oembed = await tryFetchOembedTitle(canonicalUrl);
   let extractedDuration: number | null = null;
 
-  if (!apiRes.ok && apiRes.errorKind === 'no_key') {
+  if (!apiRes.ok) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 5000);
     try {
@@ -740,18 +721,25 @@ export async function fetchYouTubePlaylistMetadata(
   let videos: YouTubePlaylistVideoItem[] = [];
 
   try {
-    const resp = await fetch(canonicalUrl, {
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (compatible; StudyPilot/1.0)',
-        'Accept-Language': 'en-US,en;q=0.9',
-      },
-    });
-    if (resp.ok) {
-      const html = await resp.text();
-      const extracted = extractPlaylistItemsFromHtml(html);
-      if (extracted.title) playlistTitle = extracted.title;
-      if (extracted.channelTitle) channelTitle = extracted.channelTitle;
-      videos = extracted.videos;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
+    try {
+      const resp = await fetch(canonicalUrl, {
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (compatible; StudyPilot/1.0)',
+          'Accept-Language': 'en-US,en;q=0.9',
+        },
+        signal: controller.signal,
+      });
+      if (resp.ok) {
+        const html = await resp.text();
+        const extracted = extractPlaylistItemsFromHtml(html);
+        if (extracted.title) playlistTitle = extracted.title;
+        if (extracted.channelTitle) channelTitle = extracted.channelTitle;
+        videos = extracted.videos;
+      }
+    } finally {
+      clearTimeout(timer);
     }
   } catch (err) {
     console.error('[YouTubeFallback] Playlist HTML fetch failed:', playlistId, err);
@@ -759,30 +747,36 @@ export async function fetchYouTubePlaylistMetadata(
 
   if (videos.length === 0) {
     try {
-      const feedUrl = `https://www.youtube.com/feeds/videos.xml?playlist_id=${encodeURIComponent(playlistId)}`;
-      const feedResp = await fetch(feedUrl);
-      if (feedResp.ok) {
-        const xml = await feedResp.text();
-        const feedTitleMatch = xml.match(/<title>([^<]+)<\/title>/);
-        if (feedTitleMatch?.[1]) playlistTitle = feedTitleMatch[1];
-        const authorMatch = xml.match(/<author>\s*<name>([^<]+)<\/name>/);
-        if (authorMatch?.[1]) channelTitle = authorMatch[1];
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 8000);
+      try {
+        const feedUrl = `https://www.youtube.com/feeds/videos.xml?playlist_id=${encodeURIComponent(playlistId)}`;
+        const feedResp = await fetch(feedUrl, { signal: controller.signal });
+        if (feedResp.ok) {
+          const xml = await feedResp.text();
+          const feedTitleMatch = xml.match(/<title>([^<]+)<\/title>/);
+          if (feedTitleMatch?.[1]) playlistTitle = feedTitleMatch[1];
+          const authorMatch = xml.match(/<author>\s*<name>([^<]+)<\/name>/);
+          if (authorMatch?.[1]) channelTitle = authorMatch[1];
 
-        const entryMatches = xml.matchAll(/<entry>([\s\S]*?)<\/entry>/g);
-        for (const m of entryMatches) {
-          const entry = m[1];
-          const vid = entry.match(/<yt:videoId>([^<]+)<\/yt:videoId>/)?.[1];
-          const vTitle = entry.match(/<title>([^<]+)<\/title>/)?.[1];
-          if (vid && /^[a-zA-Z0-9_-]{11}$/.test(vid)) {
-            videos.push({
-              videoId: vid,
-              url: `https://www.youtube.com/watch?v=${vid}`,
-              title: vTitle ?? `Lecture ${videos.length + 1}`,
-              durationMinutes: 30,
-              index: videos.length + 1,
-            });
+          const entryMatches = xml.matchAll(/<entry>([\s\S]*?)<\/entry>/g);
+          for (const m of entryMatches) {
+            const entry = m[1];
+            const vid = entry.match(/<yt:videoId>([^<]+)<\/yt:videoId>/)?.[1];
+            const vTitle = entry.match(/<title>([^<]+)<\/title>/)?.[1];
+            if (vid && /^[a-zA-Z0-9_-]{11}$/.test(vid)) {
+              videos.push({
+                videoId: vid,
+                url: `https://www.youtube.com/watch?v=${vid}`,
+                title: vTitle ?? `Lecture ${videos.length + 1}`,
+                durationMinutes: 30,
+                index: videos.length + 1,
+              });
+            }
           }
         }
+      } finally {
+        clearTimeout(timer);
       }
     } catch (err) {
       console.error('[YouTubeFallback] Playlist RSS feed failed:', playlistId, err);
@@ -832,7 +826,8 @@ export function buildLectureSessions(
   startDateYMD?: string,
   startTimeHM = '18:00',
 ): ScheduledSlot[] {
-  const maxDailyMins = Math.max(30, Math.min(240, Math.round(dailyHours * 60)));
+  const safeDailyHours = Number.isFinite(dailyHours) ? dailyHours : 3;
+  const maxDailyMins = Math.max(30, Math.min(240, Math.round(safeDailyHours * 60)));
   const sessionCap = Math.min(maxDailyMins, 90);
   const slots: ScheduledSlot[] = [];
 
@@ -869,7 +864,8 @@ export function buildPlaylistSessions(
   startDateYMD?: string,
   startTimeHM = '18:00',
 ): ScheduledSlot[] {
-  const dailyBudget = Math.max(30, Math.min(360, Math.round(dailyHours * 60)));
+  const safeDailyHours = Number.isFinite(dailyHours) ? dailyHours : 3;
+  const dailyBudget = Math.max(30, Math.min(360, Math.round(safeDailyHours * 60)));
   const baseDate = startDateYMD ?? getDateKeyIST(new Date());
   const slots: ScheduledSlot[] = [];
 

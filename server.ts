@@ -85,6 +85,10 @@ async function requireFirebaseAuth(
   }
   try {
     const decoded = await adminAuth.verifyIdToken(token);
+    if (!decoded.email_verified) {
+      res.status(403).json({ error: 'Please verify your email address to continue.' });
+      return;
+    }
     req.firebaseUser = decoded;
     next();
   } catch (err) {
@@ -93,7 +97,43 @@ async function requireFirebaseAuth(
   }
 }
 
+// Lightweight per-user sliding-window rate limiter for AI & YouTube endpoints
+const rateBuckets = new Map<string, { count: number; resetAt: number }>();
+
+function rateLimitPerUser(maxRequests: number, windowMs = 60_000) {
+  return (req: AuthedRequest, res: Response, next: NextFunction): void => {
+    const uid = req.firebaseUser?.uid ?? req.ip ?? 'anon';
+    const key = `${req.path}:${uid}`;
+    const now = Date.now();
+    const bucket = rateBuckets.get(key);
+    if (!bucket || now >= bucket.resetAt) {
+      rateBuckets.set(key, { count: 1, resetAt: now + windowMs });
+      if (rateBuckets.size > 5000) {
+        for (const [k, v] of rateBuckets.entries()) {
+          if (now >= v.resetAt) rateBuckets.delete(k);
+        }
+      }
+      next();
+      return;
+    }
+    if (bucket.count >= maxRequests) {
+      res.status(429).json({ error: 'Too many requests. Please wait a moment and try again.' });
+      return;
+    }
+    bucket.count += 1;
+    next();
+  };
+}
+
 app.use('/api', requireCsrfHeader);
+
+app.get('/api/health', (_req: Request, res: Response) => {
+  res.json({
+    ok: true,
+    tz: process.env.TZ || 'Asia/Kolkata',
+    aiConfigured: isNexusConfigured(),
+  });
+});
 
 // -------------------- DEV-ONLY SETUP DIAGNOSTICS (HIDDEN IN PRODUCTION) --------------------
 
@@ -176,221 +216,279 @@ app.get('/api/ai/status', requireFirebaseAuth, (_req: AuthedRequest, res: Respon
 
 // -------------------- AI ASSISTANT PLANNER (INTENT + DETERMINISTIC SCHEDULER) --------------------
 
-app.post('/api/assistant/plan', requireFirebaseAuth, async (req: AuthedRequest, res: Response) => {
-  try {
-    const body = req.body as {
-      message?: string;
-      history?: Array<{ role: 'user' | 'assistant'; text: string }>;
-      language?: 'english' | 'hinglish' | 'both';
-      dailyHours?: number;
-      tasks?: SchedulerTaskInput[];
-      availabilityBlocks?: SchedulerBlockInput[];
-      notes?: Array<{ id: string; title: string }>;
-      prefetchedYoutube?: { title: string; url: string; totalMinutes: number } | null;
-    };
+const AssistantPlanBodySchema = z.object({
+  message: z.string().trim().min(1, 'Message cannot be empty.').max(4000),
+  history: z
+    .array(
+      z.object({
+        role: z.enum(['user', 'assistant']),
+        text: z.string().max(4000),
+      }),
+    )
+    .max(30)
+    .default([]),
+  language: z.enum(['english', 'hinglish', 'both']).default('both'),
+  dailyHours: z.coerce.number().finite().min(0.5).max(16).default(3),
+  tasks: z.array(z.any()).max(200).default([]),
+  availabilityBlocks: z.array(z.any()).max(100).default([]),
+  notes: z
+    .array(
+      z.object({
+        id: z.string(),
+        title: z.string(),
+      }),
+    )
+    .max(100)
+    .default([]),
+  prefetchedYoutube: z
+    .object({
+      title: z.string(),
+      url: z.string(),
+      totalMinutes: z.coerce.number().finite().min(1),
+    })
+    .nullable()
+    .optional(),
+});
 
-    const message = typeof body.message === 'string' ? body.message.trim() : '';
-    if (!message) {
-      res.status(400).json({ error: 'Message cannot be empty.' });
-      return;
-    }
+app.post(
+  '/api/assistant/plan',
+  requireFirebaseAuth,
+  rateLimitPerUser(20),
+  async (req: AuthedRequest, res: Response) => {
+    try {
+      const parsedBody = AssistantPlanBodySchema.safeParse(req.body ?? {});
+      if (!parsedBody.success) {
+        res.status(400).json({ error: parsedBody.error.issues[0]?.message ?? 'Invalid request payload.' });
+        return;
+      }
 
-    const dailyHours = Math.max(0.5, Math.min(16, Number(body.dailyHours ?? 3)));
-    let youtubeContext: { title: string; url: string; totalMinutes: number } | null =
-      body.prefetchedYoutube ?? null;
-    let discoveredVideo: YouTubeVideoInfo | null = null;
+      const {
+        message,
+        history,
+        language,
+        dailyHours,
+        tasks,
+        availabilityBlocks,
+        notes,
+        prefetchedYoutube,
+      } = parsedBody.data;
 
-    if (!youtubeContext) {
-      const ytMatch = message.match(/https?:\/\/(?:www\.|m\.|music\.)?(?:youtube\.com|youtu\.be)\/\S+/i);
-      if (ytMatch?.[0]) {
-        try {
-          const cleanUrl = ytMatch[0].replace(/[),.!?]+$/, '');
-          const inspected = await inspectYouTubeTarget(cleanUrl, dailyHours);
-          if (!inspected.manualEntryRequired) {
-            youtubeContext = {
-              title: inspected.info.title,
-              url: inspected.info.url,
-              totalMinutes: inspected.info.durationMinutes,
-            };
-            discoveredVideo = inspected.info;
+      let youtubeContext: { title: string; url: string; totalMinutes: number } | null =
+        prefetchedYoutube ?? null;
+      let discoveredVideo: YouTubeVideoInfo | null = null;
+
+      if (!youtubeContext) {
+        const ytMatch = message.match(/https?:\/\/(?:www\.|m\.|music\.)?(?:youtube\.com|youtu\.be)\/\S+/i);
+        if (ytMatch?.[0]) {
+          try {
+            const cleanUrl = ytMatch[0].replace(/[),.!?]+$/, '');
+            const inspected = await inspectYouTubeTarget(cleanUrl, dailyHours);
+            if (!inspected.manualEntryRequired) {
+              youtubeContext = {
+                title: inspected.info.title,
+                url: inspected.info.url,
+                totalMinutes: inspected.info.durationMinutes,
+              };
+              if (inspected.kind === 'video') {
+                discoveredVideo = inspected.info;
+              }
+            }
+          } catch (err) {
+            console.error('[AssistantPlan] YouTube inspect failed cleanly:', err);
           }
-        } catch (err) {
-          console.error('[AssistantPlan] YouTube inspect failed cleanly:', err);
         }
       }
-    }
 
-    const planResult = await runAssistantPlannerTurn({
-      message,
-      history: Array.isArray(body.history) ? body.history : [],
-      language: body.language ?? 'both',
-      dailyHours,
-      tasks: Array.isArray(body.tasks) ? body.tasks : [],
-      availabilityBlocks: Array.isArray(body.availabilityBlocks) ? body.availabilityBlocks : [],
-      notes: Array.isArray(body.notes) ? body.notes : [],
-      youtubeContext,
-    });
+      const planResult = await runAssistantPlannerTurn({
+        message,
+        history,
+        language,
+        dailyHours,
+        tasks: tasks as SchedulerTaskInput[],
+        availabilityBlocks: availabilityBlocks as SchedulerBlockInput[],
+        notes,
+        youtubeContext,
+      });
 
-    res.json({
-      unavailable: false,
-      replyText: planResult.replyText,
-      modelUsed: planResult.modelUsed,
-      proposedPlan: planResult.proposedPlan,
-      discoveredVideo,
-    });
-  } catch (err) {
-    if (err instanceof AiUnavailableError) {
+      res.json({
+        unavailable: false,
+        replyText: planResult.replyText,
+        modelUsed: planResult.modelUsed,
+        proposedPlan: planResult.proposedPlan,
+        discoveredVideo,
+      });
+    } catch (err) {
+      if (err instanceof AiUnavailableError) {
+        res.json({
+          unavailable: true,
+          replyText: 'Assistant is taking a short break, you can still add tasks manually.',
+        });
+        return;
+      }
+      console.error('[AssistantPlan] Server error:', err);
       res.json({
         unavailable: true,
         replyText: 'Assistant is taking a short break, you can still add tasks manually.',
       });
-      return;
     }
-    console.error('[AssistantPlan] Server error:', err);
-    res.json({
-      unavailable: true,
-      replyText: 'Assistant is taking a short break, you can still add tasks manually.',
-    });
-  }
-});
+  },
+);
 
 // -------------------- YOUTUBE INSPECTION (CLOUD FUNCTION SERVICE + CACHE + SAFE FALLBACK) --------------------
 
-app.post('/api/youtube/inspect', requireFirebaseAuth, async (req: AuthedRequest, res: Response) => {
-  const body = req.body as {
-    url?: string;
-    mode?: 'auto' | 'video' | 'playlist';
-    startDate?: string;
-    startTime?: string;
-    dailyHours?: number;
-    cachedVideos?: Record<string, CachedVideoRecord>;
-  };
+const YouTubeInspectBodySchema = z.object({
+  url: z.string().trim().min(1, 'Please paste a YouTube video or playlist link first.').max(500),
+  mode: z.enum(['auto', 'video', 'playlist']).optional(),
+  startDate: z.string().max(20).optional(),
+  startTime: z.string().max(10).optional(),
+  dailyHours: z.coerce.number().finite().min(0.5).max(16).default(3),
+  cachedVideos: z.record(z.string(), z.any()).optional(),
+});
 
-  if (!body.url?.trim()) {
-    res.status(400).json({ error: 'Please paste a YouTube video or playlist link first.' });
-    return;
-  }
-
-  const dailyHours = Math.max(0.5, Math.min(16, Number(body.dailyHours ?? 3)));
-  const cachedRecordMap = new Map<string, CachedVideoRecord>(
-    Object.entries(body.cachedVideos ?? {}),
-  );
-
-  try {
-    const result = await inspectYouTubeTarget(body.url, dailyHours, {
-      mode: body.mode,
-      startDate: body.startDate,
-      startTime: body.startTime,
-      cache: {
-        async getVideo(videoId) {
-          return cachedRecordMap.get(videoId) ?? null;
-        },
-        async getVideosBatch(videoIds) {
-          const map = new Map<string, CachedVideoRecord>();
-          for (const id of videoIds) {
-            const hit = cachedRecordMap.get(id);
-            if (hit) map.set(id, hit);
-          }
-          return map;
-        },
-      },
-    });
-    res.json(result);
-  } catch (err) {
-    console.error('[YouTubeInspect] Handled failure:', err);
-    const vid = extractYouTubeVideoId(body.url);
-    if (!vid) {
-      res.status(400).json({ error: 'Please enter a valid YouTube link (youtube.com or youtu.be).' });
+app.post(
+  '/api/youtube/inspect',
+  requireFirebaseAuth,
+  rateLimitPerUser(30),
+  async (req: AuthedRequest, res: Response) => {
+    const parsedBody = YouTubeInspectBodySchema.safeParse(req.body ?? {});
+    if (!parsedBody.success) {
+      res.status(400).json({ error: parsedBody.error.issues[0]?.message ?? 'Invalid YouTube request.' });
       return;
     }
-    res.json({
-      kind: 'video',
-      hasBothVideoAndPlaylist: false,
-      cacheHit: false,
-      manualEntryRequired: true,
-      friendlyMessage:
-        "YouTube couldn't auto-fetch this lecture's duration right now. Enter the title and duration below to schedule it manually.",
-      info: {
-        videoId: vid,
-        url: `https://www.youtube.com/watch?v=${vid}`,
-        title: `YouTube Lecture (${vid})`,
-        channelTitle: 'YouTube',
-        durationMinutes: 45,
-        thumbnailUrl: `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`,
-        source: 'manual',
-      },
-      suggestedSlots: [],
-    });
-  }
-});
+
+    const { url, mode, startDate, startTime, dailyHours, cachedVideos } = parsedBody.data;
+    const cachedRecordMap = new Map<string, CachedVideoRecord>(
+      Object.entries((cachedVideos ?? {}) as Record<string, CachedVideoRecord>),
+    );
+
+    try {
+      const result = await inspectYouTubeTarget(url, dailyHours, {
+        mode,
+        startDate,
+        startTime,
+        cache: {
+          async getVideo(videoId) {
+            return cachedRecordMap.get(videoId) ?? null;
+          },
+          async getVideosBatch(videoIds) {
+            const map = new Map<string, CachedVideoRecord>();
+            for (const id of videoIds) {
+              const hit = cachedRecordMap.get(id);
+              if (hit) map.set(id, hit);
+            }
+            return map;
+          },
+        },
+      });
+      res.json(result);
+    } catch (err) {
+      console.error('[YouTubeInspect] Handled failure:', err);
+      const vid = extractYouTubeVideoId(url);
+      if (!vid) {
+        res.status(400).json({ error: 'Please enter a valid YouTube link (youtube.com or youtu.be).' });
+        return;
+      }
+      res.json({
+        kind: 'video',
+        hasBothVideoAndPlaylist: false,
+        cacheHit: false,
+        manualEntryRequired: true,
+        friendlyMessage:
+          "YouTube couldn't auto-fetch this lecture's duration right now. Enter the title and duration below to schedule it manually.",
+        info: {
+          videoId: vid,
+          url: `https://www.youtube.com/watch?v=${vid}`,
+          title: `YouTube Lecture (${vid})`,
+          channelTitle: 'YouTube',
+          durationMinutes: 45,
+          thumbnailUrl: `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`,
+          source: 'manual',
+        },
+        suggestedSlots: [],
+      });
+    }
+  },
+);
 
 // -------------------- NOTES GENERATION (CHUNKED YOUTUBE TRANSCRIPT / TEXT) --------------------
 
-app.post('/api/notes/generate', requireFirebaseAuth, async (req: AuthedRequest, res: Response) => {
-  try {
-    const body = req.body as {
-      title?: string;
-      videoUrl?: string;
-      sourceText?: string;
-      language?: 'english' | 'hinglish';
-    };
+const NotesGenerateBodySchema = z.object({
+  title: z.string().trim().max(300).optional(),
+  videoUrl: z.string().trim().max(500).optional(),
+  sourceText: z.string().trim().max(60_000).optional(),
+  language: z.enum(['english', 'hinglish']).default('english'),
+});
 
-    let title = body.title?.trim() ?? '';
-    if (!title && body.videoUrl) {
-      try {
-        const inspected = await inspectYouTubeTarget(body.videoUrl, 3);
-        title = inspected.info.title;
-      } catch {
-        title = 'YouTube Lecture Notes';
+app.post(
+  '/api/notes/generate',
+  requireFirebaseAuth,
+  rateLimitPerUser(10),
+  async (req: AuthedRequest, res: Response) => {
+    try {
+      const parsedBody = NotesGenerateBodySchema.safeParse(req.body ?? {});
+      if (!parsedBody.success) {
+        res.status(400).json({ error: parsedBody.error.issues[0]?.message ?? 'Invalid notes request.' });
+        return;
       }
-    }
-    if (!title) {
-      res.status(400).json({ error: 'Please provide a lecture title or YouTube URL.' });
-      return;
-    }
 
-    const result = await generateChunkedStudyNotes({
-      title,
-      videoUrl: body.videoUrl?.trim() || undefined,
-      sourceText: body.sourceText?.trim() || undefined,
-      language: body.language === 'hinglish' ? 'hinglish' : 'english',
-    });
+      const { videoUrl, sourceText, language } = parsedBody.data;
+      let title = parsedBody.data.title ?? '';
+      if (!title && videoUrl) {
+        try {
+          const inspected = await inspectYouTubeTarget(videoUrl, 3);
+          title = inspected.info.title;
+        } catch {
+          title = 'YouTube Lecture Notes';
+        }
+      }
+      if (!title) {
+        res.status(400).json({ error: 'Please provide a lecture title or YouTube URL.' });
+        return;
+      }
 
-    if (result.needsTranscript) {
-      res.json({
-        needsTranscript: true,
-        message: result.message,
-      });
-      return;
-    }
-
-    res.json({
-      needsTranscript: false,
-      generated: {
+      const result = await generateChunkedStudyNotes({
         title,
-        videoUrl: body.videoUrl?.trim() || undefined,
-        summary: result.summary,
-        keyPoints: result.keyPoints,
-        formulasAndDefinitions: result.formulasAndDefinitions,
-        flashcards: result.flashcards,
-        content: result.content,
-        language: body.language === 'hinglish' ? 'hinglish' : 'english',
-        usedTranscript: result.usedTranscript,
-      },
-    });
-  } catch (err) {
-    if (err instanceof AiUnavailableError) {
+        videoUrl: videoUrl || undefined,
+        sourceText: sourceText || undefined,
+        language,
+      });
+
+      if (result.needsTranscript) {
+        res.json({
+          needsTranscript: true,
+          message: result.message,
+        });
+        return;
+      }
+
+      res.json({
+        needsTranscript: false,
+        generated: {
+          title,
+          videoUrl: videoUrl || undefined,
+          summary: result.summary,
+          keyPoints: result.keyPoints,
+          formulasAndDefinitions: result.formulasAndDefinitions,
+          flashcards: result.flashcards,
+          content: result.content,
+          language,
+          usedTranscript: result.usedTranscript,
+        },
+      });
+    } catch (err) {
+      if (err instanceof AiUnavailableError) {
+        res.status(503).json({
+          error: 'Assistant is taking a short break, you can still add notes or tasks manually.',
+        });
+        return;
+      }
+      console.error('[NotesGenerate] Server error:', err);
       res.status(503).json({
         error: 'Assistant is taking a short break, you can still add notes or tasks manually.',
       });
-      return;
     }
-    console.error('[NotesGenerate] Server error:', err);
-    res.status(503).json({
-      error: 'Assistant is taking a short break, you can still add notes or tasks manually.',
-    });
-  }
-});
+  },
+);
 
 // -------------------- FLASHCARDS GENERATION --------------------
 
@@ -407,50 +505,62 @@ const FlashcardsListSchema = z.object({
     .min(3),
 });
 
-app.post('/api/notes/flashcards', requireFirebaseAuth, async (req: AuthedRequest, res: Response) => {
-  try {
-    const body = req.body as {
-      title?: string;
-      content?: string;
-      keyPoints?: string[];
-      language?: 'english' | 'hinglish';
-    };
+const FlashcardsBodySchema = z.object({
+  title: z.string().trim().max(300).optional(),
+  content: z.string().trim().max(40_000).optional(),
+  keyPoints: z.array(z.string().max(1000)).max(50).optional(),
+  language: z.enum(['english', 'hinglish']).default('english'),
+});
 
-    const noteBody = `${body.title ?? ''}\n\n${(body.keyPoints ?? []).join('\n')}\n\n${body.content ?? ''}`.trim();
-    if (!noteBody) {
-      res.status(400).json({ error: 'Note content is required to generate flashcards.' });
-      return;
-    }
+app.post(
+  '/api/notes/flashcards',
+  requireFirebaseAuth,
+  rateLimitPerUser(15),
+  async (req: AuthedRequest, res: Response) => {
+    try {
+      const parsedBody = FlashcardsBodySchema.safeParse(req.body ?? {});
+      if (!parsedBody.success) {
+        res.status(400).json({ error: parsedBody.error.issues[0]?.message ?? 'Invalid flashcards request.' });
+        return;
+      }
 
-    const langRule =
-      body.language === 'hinglish'
-        ? 'Write in simple Roman Hinglish (no Devanagari), keeping technical terms in English.'
-        : 'Write in clear English.';
+      const body = parsedBody.data;
+      const noteBody = `${body.title ?? ''}\n\n${(body.keyPoints ?? []).join('\n')}\n\n${body.content ?? ''}`.trim();
+      if (!noteBody) {
+        res.status(400).json({ error: 'Note content is required to generate flashcards.' });
+        return;
+      }
 
-    const aiRes = await callAI<z.infer<typeof FlashcardsListSchema>>({
-      role: 'notes',
-      system: `Extract 6 high-yield study flashcards from these notes. ${langRule}`,
-      messages: [{ role: 'user', content: noteBody.slice(0, 8000) }],
-      jsonSchema:
-        '{"flashcards":[{"front":string,"back":string,"highlightLine":string,"tag":string}]}',
-      zodSchema: FlashcardsListSchema,
-      temperature: 0.25,
-    });
+      const langRule =
+        body.language === 'hinglish'
+          ? 'Write in simple Roman Hinglish (no Devanagari), keeping technical terms in English.'
+          : 'Write in clear English.';
 
-    res.json({ flashcards: aiRes.parsedJson?.flashcards ?? [] });
-  } catch (err) {
-    if (err instanceof AiUnavailableError) {
+      const aiRes = await callAI<z.infer<typeof FlashcardsListSchema>>({
+        role: 'notes',
+        system: `Extract 6 high-yield study flashcards from these notes. ${langRule}`,
+        messages: [{ role: 'user', content: noteBody.slice(0, 8000) }],
+        jsonSchema:
+          '{"flashcards":[{"front":string,"back":string,"highlightLine":string,"tag":string}]}',
+        zodSchema: FlashcardsListSchema,
+        temperature: 0.25,
+      });
+
+      res.json({ flashcards: aiRes.parsedJson?.flashcards ?? [] });
+    } catch (err) {
+      if (err instanceof AiUnavailableError) {
+        res.status(503).json({
+          error: 'Assistant is taking a short break, you can still add tasks manually.',
+        });
+        return;
+      }
+      console.error('[FlashcardsGenerate] Server error:', err);
       res.status(503).json({
         error: 'Assistant is taking a short break, you can still add tasks manually.',
       });
-      return;
     }
-    console.error('[FlashcardsGenerate] Server error:', err);
-    res.status(503).json({
-      error: 'Assistant is taking a short break, you can still add tasks manually.',
-    });
-  }
-});
+  },
+);
 
 // -------------------- PRACTICE SET GENERATION --------------------
 
@@ -478,80 +588,88 @@ const PracticeQuestionsSchema = z.object({
     .max(3),
 });
 
-app.post('/api/practice/generate', requireFirebaseAuth, async (req: AuthedRequest, res: Response) => {
-  try {
-    const body = req.body as {
-      noteTitle?: string;
-      noteContent?: string;
-      language?: 'english' | 'hinglish';
-    };
+const PracticeGenerateBodySchema = z.object({
+  noteTitle: z.string().trim().min(1, 'Saved note content is required to create a practice set.').max(300),
+  noteContent: z.string().trim().min(1, 'Saved note content is required to create a practice set.').max(40_000),
+  language: z.enum(['english', 'hinglish']).default('english'),
+});
 
-    if (!body.noteTitle || !body.noteContent) {
-      res.status(400).json({ error: 'Saved note content is required to create a practice set.' });
-      return;
-    }
+app.post(
+  '/api/practice/generate',
+  requireFirebaseAuth,
+  rateLimitPerUser(15),
+  async (req: AuthedRequest, res: Response) => {
+    try {
+      const parsedBody = PracticeGenerateBodySchema.safeParse(req.body ?? {});
+      if (!parsedBody.success) {
+        res.status(400).json({ error: parsedBody.error.issues[0]?.message ?? 'Invalid practice request.' });
+        return;
+      }
 
-    const langRule =
-      body.language === 'hinglish'
-        ? 'Write questions and explanations in friendly Roman Hinglish (no Devanagari), keeping technical terms in English.'
-        : 'Write in clear English.';
+      const body = parsedBody.data;
+      const langRule =
+        body.language === 'hinglish'
+          ? 'Write questions and explanations in friendly Roman Hinglish (no Devanagari), keeping technical terms in English.'
+          : 'Write in clear English.';
 
-    const aiRes = await callAI<z.infer<typeof PracticeQuestionsSchema>>({
-      role: 'practice',
-      system: `Generate 4 MCQs (with 4 options each) and 2 short-answer questions based strictly on the provided student note. ${langRule}`,
-      messages: [
-        {
-          role: 'user',
-          content: `Title: ${body.noteTitle}\n\n${body.noteContent.slice(0, 7000)}`,
-        },
-      ],
-      jsonSchema:
-        '{"mcqs":[{"question":string,"options":[string,string,string,string],"correctIndex":0|1|2|3,"explanation":string}],"shortQuestions":[{"question":string,"sampleAnswer":string,"keyPoints":[string,string,...]}]}',
-      zodSchema: PracticeQuestionsSchema,
-      temperature: 0.25,
-    });
+      const aiRes = await callAI<z.infer<typeof PracticeQuestionsSchema>>({
+        role: 'practice',
+        system: `Generate 4 MCQs (with 4 options each) and 2 short-answer questions based strictly on the provided student note. ${langRule}`,
+        messages: [
+          {
+            role: 'user',
+            content: `Title: ${body.noteTitle}\n\n${body.noteContent.slice(0, 7000)}`,
+          },
+        ],
+        jsonSchema:
+          '{"mcqs":[{"question":string,"options":[string,string,string,string],"correctIndex":0|1|2|3,"explanation":string}],"shortQuestions":[{"question":string,"sampleAnswer":string,"keyPoints":[string,string,...]}]}',
+        zodSchema: PracticeQuestionsSchema,
+        temperature: 0.25,
+      });
 
-    const parsed = aiRes.parsedJson;
-    if (!parsed) {
-      throw new AiUnavailableError();
-    }
+      const parsed = aiRes.parsedJson;
+      if (!parsed) {
+        throw new AiUnavailableError();
+      }
 
-    const questions = [
-      ...parsed.mcqs.map((q, i) => ({
-        id: `mcq_${Date.now()}_${i}`,
-        kind: 'mcq' as const,
-        question: q.question,
-        options: q.options,
-        correctIndex: q.correctIndex,
-        explanation: q.explanation,
-      })),
-      ...parsed.shortQuestions.map((q, i) => ({
-        id: `short_${Date.now()}_${i}`,
-        kind: 'short' as const,
-        question: q.question,
-        sampleAnswer: q.sampleAnswer,
-        keyPoints: q.keyPoints,
-      })),
-    ];
+      const questions = [
+        ...parsed.mcqs.map((q, i) => ({
+          id: `mcq_${Date.now()}_${i}`,
+          kind: 'mcq' as const,
+          question: q.question,
+          options: q.options,
+          correctIndex: q.correctIndex,
+          explanation: q.explanation,
+        })),
+        ...parsed.shortQuestions.map((q, i) => ({
+          id: `short_${Date.now()}_${i}`,
+          kind: 'short' as const,
+          question: q.question,
+          sampleAnswer: q.sampleAnswer,
+          keyPoints: q.keyPoints,
+        })),
+      ];
 
-    res.json({ questions });
-  } catch (err) {
-    if (err instanceof AiUnavailableError) {
+      res.json({ questions });
+    } catch (err) {
+      if (err instanceof AiUnavailableError) {
+        res.status(503).json({
+          error: 'Assistant is taking a short break, you can still add tasks manually.',
+        });
+        return;
+      }
+      console.error('[PracticeGenerate] Server error:', err);
       res.status(503).json({
         error: 'Assistant is taking a short break, you can still add tasks manually.',
       });
-      return;
     }
-    console.error('[PracticeGenerate] Server error:', err);
-    res.status(503).json({
-      error: 'Assistant is taking a short break, you can still add tasks manually.',
-    });
-  }
-});
+  },
+);
 
 // -------------------- VITE / STATIC SERVER --------------------
 
 async function startServer() {
+  let healthInterval: ReturnType<typeof setInterval> | undefined;
   const existingDiskReport = await loadModelReportFromDisk();
   if (isNexusConfigured()) {
     const staleMs = 6 * 60 * 60 * 1000;
@@ -563,7 +681,7 @@ async function startServer() {
       void runNexusModelHealthCheck({ writeFile: true });
     }
     // Periodic 6-hour Nexus health refresh in background
-    setInterval(() => {
+    healthInterval = setInterval(() => {
       if (isNexusConfigured()) {
         void runNexusModelHealthCheck({ writeFile: true });
       }
@@ -584,9 +702,17 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const httpServer = app.listen(PORT, '0.0.0.0', () => {
     console.log(`StudyPilot running on http://localhost:${PORT} (TZ=${process.env.TZ})`);
   });
+
+  const shutdown = (signal: string) => {
+    console.log(`[Server] Received ${signal}, shutting down gracefully...`);
+    if (healthInterval) clearInterval(healthInterval);
+    httpServer.close(() => process.exit(0));
+  };
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
 }
 
 void startServer();
